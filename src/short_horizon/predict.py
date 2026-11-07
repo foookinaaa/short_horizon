@@ -1,7 +1,7 @@
 """Submission skeleton — a working model in the required interface.
 
-It implements the baseline (OLS on top-of-book imbalance) with coefficients in
-`COEFFICIENTS`; replace them, and the `predict_day` body, with your own model.
+It implements the baseline (OLS on top-of-book imbalance) with trained
+coefficients in `COEFFICIENTS`.
 
 Note what makes this pass the causality check: every prediction at t is built
 only from the row at t. As soon as you add rolling features, use backward-only
@@ -16,9 +16,29 @@ import pyarrow.parquet as pq
 from common import (HORIZONS, PREDICTION_COLUMNS, TARGET_INSTRUMENTS,
                     grid_points, read_day)
 
-# (intercept, slope) per instrument and horizon. Placeholders — fit your own.
+# (intercept, slope) fitted by baseline.fit on 2025-09-15 through 2026-09-14
+# using meta/target_clip.parquet. Includes both training and validation data.
 COEFFICIENTS = {
-    instrument: {h: (0.0, 0.0) for h in HORIZONS} for instrument in TARGET_INSTRUMENTS
+    "BTCUSDT_PERP": {
+        "y_500ms": (-1.1900907602935292e-07, 1.6581781093660342e-05),
+        "y_2s": (-2.697053559353362e-07, 3.518967259505314e-05),
+        "y_8s": (-4.996383743482511e-07, 5.490584149881399e-05),
+    },
+    "ETHUSDT_PERP": {
+        "y_500ms": (-1.844691794066025e-07, 2.2909619103239188e-05),
+        "y_2s": (-3.5659671772730935e-07, 4.1992748295676705e-05),
+        "y_8s": (-6.052602709493881e-07, 5.722724723188292e-05),
+    },
+    "SOLUSDT_PERP": {
+        "y_500ms": (-2.530096242786289e-07, 3.2674883140296095e-05),
+        "y_2s": (-5.040873799813419e-07, 6.26417124435122e-05),
+        "y_8s": (-7.951994393697261e-07, 8.755368332853072e-05),
+    },
+    "1000PEPEUSDT_PERP": {
+        "y_500ms": (-4.480971172501986e-07, 2.6608613094653242e-05),
+        "y_2s": (-8.476454248084781e-07, 4.981252173145554e-05),
+        "y_8s": (-1.1650935007351094e-06, 6.433194753135063e-05),
+    },
 }
 
 
