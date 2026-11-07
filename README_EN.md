@@ -119,14 +119,20 @@ Columns: `ts`, `y_500ms`, `y_2s`, `y_8s` for every grid point. Perpetuals only; 
 
 ## Baseline
 
-Linear regression on the perpetual's own best bid/ask queue imbalance:
+The experimental `baseline.py` fits a regression with linear and cubic terms
+of the perpetual's own best bid/ask queue imbalance:
 
 ```
 imb(t) = (bid_qty − ask_qty) / (bid_qty + ask_qty)
-ŷ_H(t) = a + b · imb(t)
+ŷ_H(t) = a + b · imb(t) + c · imb(t)³
 ```
 
 Coefficients are estimated by ordinary least squares (OLS) on the training set, separately for each (perpetual, horizon) pair.
+
+Training accumulates feature and target products one day at a time. Validation
+correlations use the fitted cubic predictions. `predict.py` still implements
+the linear model `a + b · imb(t)` with its existing coefficients fitted on the
+full train-plus-validation period; it is separate from this experiment.
 
 ## Periods
 

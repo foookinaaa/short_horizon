@@ -54,32 +54,22 @@ def imbalance_and_targets(data_dir, instrument, date, clip=None):
 
 
 def fit(data_dir, instrument, train_start_end_dates, clip):
-    """
-    Trains one linear regression per prediction horizon,
-        using order book imbalance as the single input
-        yh = ah * bh * x
-            x - imbalance,
-            yh - target return for horizon
-            a - intercept; b - slope
-        The function processes one day at a time,
-        keeping running sums instead of storing the entire training set.
+    """Fit y_h = intercept_h + linear_h * x + cubic_h * x**3 by OLS.
 
-    return: {
-        "y_500ms": (intercept_500ms, slope_500ms),
-        "y_2s": (intercept_2s, slope_2s),
-        "y_8s": (intercept_8s, slope_8s),
-    }
-    """
-    # Number of usable observations
-    n_rows = 0.0
-    # Sum of imbalance values
-    x_sum = 0.0
-    # Sum of squared imbalance values
-    x_squared_sum = 0.0
-    y_sum = {h: 0.0 for h in HORIZONS}
-    xy_sum = {h: 0.0 for h in HORIZONS}
+    x is top-of-book imbalance. Each horizon has its own coefficients, but
+    all horizons use the same rows with finite features and clipped targets.
 
-    # dates(train[0], train[1])
+    Accumulate X.T @ X and X.T @ y one day at a time, where X has columns
+    [1, x, x**3]. This avoids storing the full training set. Observations
+    have equal weight, so days with more usable rows contribute more.
+
+    Return {horizon: (intercept, linear_coef, cubic_coef)}, or None if no
+    usable observations exist. A least-squares solve of the accumulated
+    system also supports rank-deficient features, such as constant imbalance.
+    """
+    feature_products = np.zeros((3, 3), dtype="float64")
+    target_products = np.zeros((3, len(HORIZONS)), dtype="float64")
+
     for date in dates(*train_start_end_dates):
         r = imbalance_and_targets(data_dir, instrument, date, clip)
         if r is None:
@@ -91,30 +81,20 @@ def fit(data_dir, instrument, train_start_end_dates, clip):
             # a row is usable only if its imbalance and all three targets are finite
             mask &= np.isfinite(yh_sums[h])
         x = x_imbalances[mask]
-        n_rows += len(x)
-        x_sum += x.sum()
-        x_squared_sum += (x * x).sum()
-        for h in HORIZONS:
-            y = yh_sums[h][mask]
-            y_sum[h] += y.sum()
-            xy_sum[h] += (x * y).sum()
+        features = np.column_stack((np.ones(len(x)), x, x**3))
+        targets = np.column_stack([yh_sums[h][mask] for h in HORIZONS])
+        feature_products += features.T @ features
+        target_products += features.T @ targets
 
-    # alculate the regression coefficients:
-    if n_rows == 0:
+    # The intercept's squared-feature sum equals the observation count.
+    if feature_products[0, 0] == 0:
         return None
-    # days with more usable observations contribute more to the fit
-    var = x_squared_sum - x_sum * x_sum / n_rows
-    out = {}
-    for h in HORIZONS:
-        b = (xy_sum[h] - x_sum * y_sum[h] / n_rows) / var
-        # ah = yh_mean - bh * x_mean
-        out[h] = (y_sum[h] / n_rows - b * x_sum / n_rows, b)   # intercept, slope
-
-    return out
+    coefficients = np.linalg.lstsq(feature_products, target_products, rcond=None)[0]
+    return {h: tuple(coefficients[:, j]) for j, h in enumerate(HORIZONS)}
 
 
-def score(data_dir, instrument, valid_start_end_dates, clip):
-    """Daily Pearson correlation, as the metric defines it."""
+def score(data_dir, instrument, valid_start_end_dates, clip, coefficients):
+    """Daily Pearson correlation of fitted cubic predictions and targets."""
     rho = {h: [] for h in HORIZONS}
     for date in dates(*valid_start_end_dates):
         r = imbalance_and_targets(data_dir, instrument, date, clip)
@@ -127,10 +107,12 @@ def score(data_dir, instrument, valid_start_end_dates, clip):
             if mask.sum() < 10_000:
                 continue
             x, y = x_imbalances[mask], yh_sums[h][mask]
-            if x.std() == 0 or y.std() == 0:
+            intercept, linear_coef, cubic_coef = coefficients[h]
+            prediction = intercept + linear_coef * x + cubic_coef * x**3
+            if prediction.std() == 0 or y.std() == 0:
                 rho[h].append(0.0)
             else:
-                rho[h].append(float(np.corrcoef(x, y)[0, 1]))
+                rho[h].append(float(np.corrcoef(prediction, y)[0, 1]))
     return rho
 
 
@@ -143,22 +125,20 @@ def main():
 
     clips = load_clip(args.data_dir)
     cells = []
-    print(f"{'instrument':20} {'horizon':9} {'slope':>11} {'corr':>8} {'SE':>8} {'days':>5}")
+    print(f"{'instrument':20} {'horizon':9} {'linear':>11} {'cubic':>11} {'corr':>8} {'SE':>8} {'days':>5}")
     for instrument in TARGET_INSTRUMENTS:
         clip = {h: clips[(instrument, h)] for h in HORIZONS}
-        # {"y_500ms": (intercept_500ms, slope_500ms),
-        # "y_2s": (intercept_2s, slope_2s),
-        # "y_8s": (intercept_8s, slope_8s),}
+        # Each horizon maps to (intercept, linear coefficient, cubic coefficient).
         coef = fit(args.data_dir, instrument, args.train, clip)
         if coef is None:
             continue
-        rho = score(args.data_dir, instrument, args.valid, clip)
+        rho = score(args.data_dir, instrument, args.valid, clip, coef)
         for h in HORIZONS:
             corr_val_h = np.array(rho[h])
             se = corr_val_h.std(ddof=1) / np.sqrt(len(corr_val_h)) \
                 if len(corr_val_h) > 1 else float("nan")
             cells.append(corr_val_h.mean())
-            print(f"{instrument:20} {h:9} {coef[h][1]:11.3e} {corr_val_h.mean():8.4f} {se:8.4f} {len(corr_val_h):5d}")
+            print(f"{instrument:20} {h:9} {coef[h][1]:11.3e} {coef[h][2]:11.3e} {corr_val_h.mean():8.4f} {se:8.4f} {len(corr_val_h):5d}")
 
     print(f"\nscore (mean over {len(cells)} cells): {np.mean(cells):.4f}")
 
