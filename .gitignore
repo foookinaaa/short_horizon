@@ -1,0 +1,7 @@
+*.parquet
+*.tar
+data/
+__pycache__
+.venv
+.idea/
+.DS_Store
