@@ -1,7 +1,3 @@
-"""Shared constants and loading helpers for the dataset.
-
-All paths are relative to the data root you were given; point `--data-dir` at it.
-"""
 import datetime as dt
 import os
 
@@ -75,6 +71,7 @@ def grid_points(date, step_ms=GRID_MS):
     """Grid timestamps for a UTC day, in milliseconds."""
     t0 = int(dt.datetime.fromisoformat(date)
              .replace(tzinfo=dt.timezone.utc).timestamp()) * 1000
+    # There are 24 × 60 × 60 × 1000 = 86,400,000 milliseconds in a UTC day
     return np.arange(t0, t0 + 86_400_000, step_ms, dtype="int64")
 
 

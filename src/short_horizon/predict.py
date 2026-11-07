@@ -3,8 +3,6 @@
 It implements the baseline (OLS on top-of-book imbalance) with coefficients in
 `COEFFICIENTS`; replace them, and the `predict_day` body, with your own model.
 
-    python predict.py --data-dir ./data --date 2026-09-20 --out preds.parquet
-
 Note what makes this pass the causality check: every prediction at t is built
 only from the row at t. As soon as you add rolling features, use backward-only
 windows — a centred window or a shift(-k) will be caught and disqualified.
@@ -20,7 +18,7 @@ from common import (HORIZONS, PREDICTION_COLUMNS, TARGET_INSTRUMENTS,
 
 # (intercept, slope) per instrument and horizon. Placeholders — fit your own.
 COEFFICIENTS = {
-    inst: {h: (0.0, 0.0) for h in HORIZONS} for inst in TARGET_INSTRUMENTS
+    instrument: {h: (0.0, 0.0) for h in HORIZONS} for instrument in TARGET_INSTRUMENTS
 }
 
 
@@ -30,6 +28,7 @@ def predict_day(data_dir, instrument, date):
     Must return exactly len(grid) values: the grid is fixed, not derived from
     whatever rows happen to be present.
     """
+    #  172,800 timestamp with 500ms each
     grid = grid_points(date)
     preds = {h: np.zeros(len(grid)) for h in HORIZONS}
 
@@ -42,14 +41,14 @@ def predict_day(data_dir, instrument, date):
     bid = book["bid_qty"].to_numpy().astype("float64")
     ask = book["ask_qty"].to_numpy().astype("float64")
     total = bid + ask
-    imb = np.where(total > 0, (bid - ask) / np.where(total > 0, total, 1.0), 0.0)
+    imbalance = np.where(total > 0, (bid - ask) / np.where(total > 0, total, 1.0), 0.0)
 
     # place the rows we have onto the grid; points without a row stay at 0
     i = np.searchsorted(grid, ts)
     hit = (i < len(grid)) & (grid[np.minimum(i, len(grid) - 1)] == ts)
     for h in HORIZONS:
         a, b = COEFFICIENTS[instrument][h]
-        preds[h][i[hit]] = a + b * imb[hit]
+        preds[h][i[hit]] = a + b * imbalance[hit]
     return grid, preds
 
 
