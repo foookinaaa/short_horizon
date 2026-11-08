@@ -28,6 +28,7 @@ def filter_imbalance(timestamps, observations, q=.1, r=1., initial_variance=1., 
 
     filtered = np.full(len(values), np.nan)
     residual = np.full(len(values), np.nan)
+    # state is the estimate itself, while variance tracks how uncertain it is
     state = None
     variance = float(initial_variance)
     previous_ts = None
@@ -39,8 +40,12 @@ def filter_imbalance(timestamps, observations, q=.1, r=1., initial_variance=1., 
                 state = observed
                 filtered[i], residual[i] = state, 0.
         else:
+            # predicted estimate stays at the previous estimate
             variance += q * ((timestamp-previous_ts) / step_ms)
             if math.isfinite(observed):
+                # how much weight to give the new observation.
+                # A larger predicted variance gives the observation more weight.
+                # A larger observation noise variance r gives it less.
                 gain = variance / (variance+r)
                 state += gain * (observed-state)
                 variance *= 1.-gain
