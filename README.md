@@ -174,10 +174,13 @@ python predict.py --data-dir <DIR> --date <YYYY-MM-DD> --out <PATH>.parquet
 | `common.py` | константы и хелперы: состав инструментов, сетки, восстановление полной сетки котировок, выравнивание баров сделок |
 | `baseline.py` | бейзлайн целиком: обучение на трейне, оценка метрикой на валидации |
 | `predict.py` | рабочий шаблон сдачи в требуемом интерфейсе — замените коэффициенты и тело `predict_day` |
+| `experiments.py` | временные разбиения, потоковый МНК, обучение моделей и дневные метрики для экспериментов |
 
 Нужны `numpy` и `pyarrow`. Запуск:
 
 ```
 python src/short_horizon/baseline.py --data-dir ./data --train 2025-09-15 2026-07-14 --valid 2026-07-15 2026-09-14
 python src/short_horizon/predict.py  --data-dir ./data --date 2026-09-20 --out preds.parquet
+
+python src/short_horizon/model_v1.py --data-dir ./data --train 2025-09-15 2026-07-14 --valid 2026-07-15 2026-09-14
 ```

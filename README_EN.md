@@ -175,10 +175,13 @@ Any mismatch results in disqualification. Typical causes include `shift(-k)`, ce
 | `common.py` | constants and helper functions: instrument universe, grids, reconstruction of the full quote grid, and alignment of trade bars |
 | `baseline.py` | complete baseline: training on the training set and evaluation using the metric on the validation set |
 | `predict.py` | working submission template implementing the required interface — replace the coefficients and the body of `predict_day` |
+| `experiments.py` | chronological split, streaming OLS, estimator fitting, and daily scoring helpers for notebook experiments |
 
 Requires `numpy` and `pyarrow`. Run:
 
 ```
 python baseline.py --data-dir ./data --train 2025-09-15 2026-07-14 --valid 2026-07-15 2026-09-14
 python predict.py  --data-dir ./data --date 2026-09-20 --out preds.parquet
+
+python src/short_horizon/model_v1.py --data-dir ./data --train 2025-09-15 2026-07-14 --valid 2026-07-15 2026-09-14
 ```
