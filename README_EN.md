@@ -176,6 +176,7 @@ Any mismatch results in disqualification. Typical causes include `shift(-k)`, ce
 | `baseline.py` | complete baseline: training on the training set and evaluation using the metric on the validation set |
 | `predict.py` | working submission template implementing the required interface — replace the coefficients and the body of `predict_day` |
 | `experiments.py` | chronological split, streaming OLS, estimator fitting, and daily scoring helpers for notebook experiments |
+| `model_v1.py` | v2 notebook's CatBoost + Kalman model for all four instruments and three horizons |
 
 Requires `numpy` and `pyarrow`. Run:
 

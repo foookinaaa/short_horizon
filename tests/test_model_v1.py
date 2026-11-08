@@ -8,6 +8,7 @@ import polars as pl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/short_horizon"))
 import model_v1
+from kalman import filter_imbalance
 
 
 class ModelV1Tests(unittest.TestCase):
@@ -17,15 +18,34 @@ class ModelV1Tests(unittest.TestCase):
         features = model_v1.build_features(book)
         self.assertEqual(features.columns, ["ts", *model_v1.FEATURES])
         x = np.array([.5, -.5, 0., 0.])
+        filtered, residual = filter_imbalance(book["ts"].to_numpy(), x)
         np.testing.assert_array_equal(features.select(model_v1.FEATURES).to_numpy(),
-                                      np.column_stack((x, x**3, x**5)))
-        expected = dict(max_iter=150, learning_rate=.05, max_leaf_nodes=15,
-                        min_samples_leaf=100, l2_regularization=1.,
-                        early_stopping=False, random_state=42)
+                                      np.column_stack((x, x**3, x**5, filtered, residual)))
+        expected = dict(iterations=150, learning_rate=.05, depth=4,
+                        grow_policy="Depthwise", min_data_in_leaf=100, l2_leaf_reg=1.,
+                        loss_function="RMSE", random_seed=42, thread_count=4,
+                        use_best_model=False, verbose=False, allow_writing_files=False)
         actual = model_v1.make_model().get_params()
         for name, value in expected.items():
             self.assertEqual(actual[name], value)
-        self.assertEqual(model_v1.make_model(seed=7).random_state, 7)
+        self.assertEqual(model_v1.make_model(seed=7, threads=2).get_params()["random_seed"], 7)
+        self.assertEqual(model_v1.make_model(seed=7, threads=2).get_params()["thread_count"], 2)
+
+    def test_features_are_causal_sorted_and_reset_for_each_day(self):
+        rng = np.random.default_rng(42)
+        book = pl.DataFrame({"ts": np.arange(100)*500,
+                             "bid_qty": rng.uniform(.1, 10, 100),
+                             "ask_qty": rng.uniform(.1, 10, 100)})
+        full = model_v1.build_features(book.reverse())
+        prefix = model_v1.build_features(book.filter(pl.col("ts") <= 10_000).reverse())
+        self.assertTrue(prefix.equals(full.filter(pl.col("ts") <= 10_000)))
+        restarted = model_v1.build_features(book.slice(50))
+        self.assertEqual(restarted["imbalance_kalman"][0], restarted["imbalance"][0])
+        self.assertEqual(restarted["imbalance_residual"][0], 0.)
+
+    def test_features_handle_an_empty_book(self):
+        book = pl.DataFrame(schema={"ts": pl.Int64, "bid_qty": pl.Float64, "ask_qty": pl.Float64})
+        self.assertEqual(model_v1.build_features(book).shape, (0, 6))
 
     def test_fit_routes_each_horizon_and_its_training_clip(self):
         clips = [(-1., 1.), (-2., 2.), (-3., 3.)]
