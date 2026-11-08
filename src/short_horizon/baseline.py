@@ -53,22 +53,34 @@ def imbalance_and_targets(data_dir, instrument, date, clip=None):
     return imbalance, targets_clip
 
 
-def fit(data_dir, instrument, train_start_end_dates, clip):
-    """Fit y_h = intercept_h + linear_h * x + cubic_h * x**3 by OLS.
+def _imbalance_features(x, degree):
+    """Columns [1, x, x**3], optionally followed by x**5."""
+    if degree not in (3, 5):
+        raise ValueError("degree must be 3 or 5")
+    columns = [np.ones(len(x)), x, x**3]
+    if degree == 5:
+        columns.append(x**5)
+    return np.column_stack(columns)
+
+
+def fit(data_dir, instrument, train_start_end_dates, clip, degree=5):
+    """Fit y_h = a_h + b_h*x + c_h*x**3 (+ d_h*x**5) by OLS.
 
     x is top-of-book imbalance. Each horizon has its own coefficients, but
     all horizons use the same rows with finite features and clipped targets.
 
     Accumulate X.T @ X and X.T @ y one day at a time, where X has columns
-    [1, x, x**3]. This avoids storing the full training set. Observations
+    [1, x, x**3] for degree 3 or [1, x, x**3, x**5] for degree 5 (default).
+    This avoids storing the full training set. Observations
     have equal weight, so days with more usable rows contribute more.
 
-    Return {horizon: (intercept, linear_coef, cubic_coef)}, or None if no
-    usable observations exist. A least-squares solve of the accumulated
+    Return {horizon: (intercept, linear_coef, cubic_coef[, fifth_coef])},
+    or None if no usable observations exist. A least-squares solve of the accumulated
     system also supports rank-deficient features, such as constant imbalance.
     """
-    feature_products = np.zeros((3, 3), dtype="float64")
-    target_products = np.zeros((3, len(HORIZONS)), dtype="float64")
+    n_features = _imbalance_features(np.array([], dtype="float64"), degree).shape[1]
+    feature_products = np.zeros((n_features, n_features), dtype="float64")
+    target_products = np.zeros((n_features, len(HORIZONS)), dtype="float64")
 
     for date in dates(*train_start_end_dates):
         r = imbalance_and_targets(data_dir, instrument, date, clip)
@@ -81,7 +93,7 @@ def fit(data_dir, instrument, train_start_end_dates, clip):
             # a row is usable only if its imbalance and all three targets are finite
             mask &= np.isfinite(yh_sums[h])
         x = x_imbalances[mask]
-        features = np.column_stack((np.ones(len(x)), x, x**3))
+        features = _imbalance_features(x, degree)
         targets = np.column_stack([yh_sums[h][mask] for h in HORIZONS])
         feature_products += features.T @ features
         target_products += features.T @ targets
@@ -94,7 +106,12 @@ def fit(data_dir, instrument, train_start_end_dates, clip):
 
 
 def score(data_dir, instrument, valid_start_end_dates, clip, coefficients):
-    """Daily Pearson correlation of fitted cubic predictions and targets."""
+    """Score cubic or fifth-power predictions, inferred from coefficient count."""
+    degrees = {}
+    for h in HORIZONS:
+        if len(coefficients[h]) not in (3, 4):
+            raise ValueError(f"Expected 3 or 4 coefficients for {h}")
+        degrees[h] = 3 if len(coefficients[h]) == 3 else 5
     rho = {h: [] for h in HORIZONS}
     for date in dates(*valid_start_end_dates):
         r = imbalance_and_targets(data_dir, instrument, date, clip)
@@ -107,8 +124,7 @@ def score(data_dir, instrument, valid_start_end_dates, clip, coefficients):
             if mask.sum() < 10_000:
                 continue
             x, y = x_imbalances[mask], yh_sums[h][mask]
-            intercept, linear_coef, cubic_coef = coefficients[h]
-            prediction = intercept + linear_coef * x + cubic_coef * x**3
+            prediction = _imbalance_features(x, degrees[h]) @ coefficients[h]
             if prediction.std() == 0 or y.std() == 0:
                 rho[h].append(0.0)
             else:
@@ -121,15 +137,18 @@ def main():
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--train", nargs=2, metavar=("START", "END"), required=True)
     ap.add_argument("--valid", nargs=2, metavar=("START", "END"), required=True)
+    ap.add_argument("--degree", type=int, choices=(3, 5), default=5,
+                    help="Odd polynomial degree: 3 (cubic) or 5 (default)")
     args = ap.parse_args()
 
     clips = load_clip(args.data_dir)
     cells = []
-    print(f"{'instrument':20} {'horizon':9} {'linear':>11} {'cubic':>11} {'corr':>8} {'SE':>8} {'days':>5}")
+    fifth_header = f" {'fifth':>11}" if args.degree == 5 else ""
+    print(f"{'instrument':20} {'horizon':9} {'linear':>11} {'cubic':>11}{fifth_header} {'corr':>9} {'SE':>9} {'days':>5}")
     for instrument in TARGET_INSTRUMENTS:
         clip = {h: clips[(instrument, h)] for h in HORIZONS}
-        # Each horizon maps to (intercept, linear coefficient, cubic coefficient).
-        coef = fit(args.data_dir, instrument, args.train, clip)
+        # Coefficient order is intercept, linear, cubic, then optional fifth power.
+        coef = fit(args.data_dir, instrument, args.train, clip, degree=args.degree)
         if coef is None:
             continue
         rho = score(args.data_dir, instrument, args.valid, clip, coef)
@@ -138,9 +157,10 @@ def main():
             se = corr_val_h.std(ddof=1) / np.sqrt(len(corr_val_h)) \
                 if len(corr_val_h) > 1 else float("nan")
             cells.append(corr_val_h.mean())
-            print(f"{instrument:20} {h:9} {coef[h][1]:11.3e} {coef[h][2]:11.3e} {corr_val_h.mean():8.4f} {se:8.4f} {len(corr_val_h):5d}")
+            fifth_value = f" {coef[h][3]:11.3e}" if args.degree == 5 else ""
+            print(f"{instrument:20} {h:9} {coef[h][1]:11.3e} {coef[h][2]:11.3e}{fifth_value} {corr_val_h.mean():9.6f} {se:9.6f} {len(corr_val_h):5d}")
 
-    print(f"\nscore (mean over {len(cells)} cells): {np.mean(cells):.4f}")
+    print(f"\nscore (mean over {len(cells)} cells): {np.mean(cells):.6f}")
 
 
 if __name__ == "__main__":
