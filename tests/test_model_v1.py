@@ -1,6 +1,4 @@
 from pathlib import Path
-import ast
-import json
 import sys
 import unittest
 from unittest.mock import patch
@@ -25,13 +23,12 @@ class ModelV1Tests(unittest.TestCase):
         np.testing.assert_array_equal(features.select(model_v1.BASE_FEATURES[:5]).to_numpy(),
                                       np.column_stack((x, x**3, x**5, filtered, residual)))
         self.assertTrue(np.isnan(features.select(model_v1.BASE_FEATURES[5:]).to_numpy()).all())
-        notebook_path = Path(__file__).resolve().parents[1]/'src/short_horizon/notebooks/btc/500ms/btc_500_boost_v9.ipynb'
-        notebook = json.loads(notebook_path.read_text())
-        config = next(''.join(c['source']) for c in notebook['cells'] if 'FEATURES = [' in ''.join(c['source']))
-        selection = next(ast.literal_eval(node.value) for node in ast.parse(config).body
-                         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'FEATURES'
-                                                                 for t in node.targets))
-        self.assertEqual(list(model_v1.FEATURES), selection)
+        # Freeze the selection ported to model_v1; the experiment notebook evolves independently.
+        self.assertEqual(model_v1.FEATURES, model_v1.BASE_FEATURES + (
+            'imbalance_ETHUSDT_PERP', 'imbalance_SOLUSDT_PERP', 'imbalance_1000PEPEUSDT_PERP',
+            'return_500ms_bps_ETHUSDT_PERP', 'imbalance_change_500ms_ETHUSDT_PERP',
+            'return_500ms_bps_SOLUSDT_PERP', 'imbalance_change_500ms_SOLUSDT_PERP',
+        ))
         self.assertEqual(model_v1.KALMAN_PARAMS['q'], .3)
         expected = dict(iterations=150, learning_rate=.05, depth=4,
                         grow_policy="Depthwise", min_data_in_leaf=100, l2_leaf_reg=1.,
