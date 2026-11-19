@@ -1,19 +1,17 @@
-r"""CatBoost features/model from notebooks/btc/500ms/btc_500_boost_v9.ipynb.
+r"""Final btc_500_boost_v12 setup, applied to all four target perpetuals.
 
-By default, fit separate models for all four target instruments and all three
-horizons. Sampling covers all requested training days, with at most 500,000
-training rows per model. Validation evaluates every usable row day by day.
-Own-market inputs are imbalance, its third/fifth powers, Kalman imbalance,
-residual, 60-second volatility and price activity. Other target perpetuals
-contribute current imbalance; BTC/ETH/SOL also contribute past 500 ms return
-and imbalance change. Self inputs are excluded from cross-market features.
-PEPE return/change inputs remain disabled, matching the notebook selection.
-The filter resets each UTC day; rolling features warm up from prior book data.
+Fit a separate model for each instrument/horizon using the notebook's 31
+selected features and fixed CatBoost parameters. Own-market book, quote,
+trade, research and Hawkes features follow the selected instrument. Cross
+book imbalances use the other three perpetuals; ETH return/count signals
+remain the reference except for ETH models, which use BTC instead.
+Kalman resets each day; rolling features use causal previous-day history.
 
     python src/short_horizon/model_v1.py --data-dir ./data \
         --train 2025-09-15 2026-07-14 --valid 2026-07-15 2026-09-14
 
-Use --instruments BTCUSDT_PERP --horizons y_500ms for the notebook's scope.
+Defaults cover all four currencies and all three horizons. Use
+--instruments BTCUSDT_PERP --horizons y_500ms for the notebook's scope.
 This script evaluates models; it does not change predict.py or save weights.
 """
 import argparse
@@ -31,12 +29,14 @@ from kalman import filter_imbalance
 from regime_features import build_regime_features
 from book_activity_features import build_activity_features, load_market_history
 from cross_asset_features import load_cross_features
+from multitable_features import EXTRA_FEATURE_METADATA
+from research_features import RESEARCH_FEATURE_METADATA, load_research_pack
+from hawkes_features import HAWKES_FEATURE_METADATA, load_hawkes_features
 
-BASE_FEATURES = ("imbalance", "imbalance_cubic", "imbalance_fifth",
-                 "imbalance_kalman", "imbalance_residual",
+BASE_FEATURES = ("imbalance", "imbalance_kalman", "imbalance_residual",
                  "volatility_60s_bps", "mid_change_rate_60s")
-DYNAMIC_INSTRUMENTS = ("BTCUSDT_PERP", "ETHUSDT_PERP", "SOLUSDT_PERP")
-BOOK_COLUMNS = ("ts", "bid_qty", "ask_qty", "bid_px", "ask_px")
+BOOK_COLUMNS = ("ts", "bid_qty", "ask_qty", "bid_px", "ask_px") + tuple(
+    f"{side}_v{i:02d}" for side in ("bid", "ask") for i in range(1, 12))
 CLIP_QUANTILES = (.001, .999)
 MIN_DAILY_PAIRS = 10_000
 KALMAN_PARAMS = dict(q=.3, r=1., initial_variance=1., step_ms=500.)
@@ -44,29 +44,65 @@ REGIME_PARAMS = dict(window_ms=60_000, min_returns=100, step_ms=500)
 ACTIVITY_PARAMS = dict(activity_window_ms=60_000, min_pairs=100,
                       stability_window_ms=5_000, min_observations=8, step_ms=500)
 CATBOOST_PARAMS = dict(
-    iterations=150, learning_rate=.05, depth=4,
-    grow_policy="Depthwise", min_data_in_leaf=100, l2_leaf_reg=1.,
+    iterations=600, learning_rate=0.026359847572268943, depth=7,
+    grow_policy="Depthwise", min_data_in_leaf=438, l2_leaf_reg=0.12968438578745126,
     loss_function="RMSE", random_seed=42, thread_count=4,
     use_best_model=False, verbose=False, allow_writing_files=False,
+    random_strength=1.9997901092199892, rsm=0.9021441658600717,
+)
+
+# Frozen BTC reference selection from the final v12 notebook.
+FEATURES = (
+    'imbalance',
+    'imbalance_kalman',
+    'imbalance_residual',
+    'volatility_60s_bps',
+    'mid_change_rate_60s',
+    'depth_imbalance_1',
+    'microprice_offset_bps',
+    'trade_vwap_gap_500ms_bps',
+    'return_100ms_bps',
+    'return_500ms_bps',
+    'imbalance_ETHUSDT_PERP',
+    'imbalance_SOLUSDT_PERP',
+    'imbalance_1000PEPEUSDT_PERP',
+    'return_500ms_bps_ETHUSDT_PERP',
+    'realized_vol_30s_bps',
+    'depth_imbalance_2',
+    'depth_divergence_1_11',
+    'depth_change_500ms',
+    'trade_flow_100ms',
+    'vwap_gap_100ms_bps',
+    'vwap_gap_2s_bps',
+    'log_trade_count_500ms',
+    'hawkes_count_imbalance_100ms',
+    'hawkes_log_trade_rate_100ms',
+    'hawkes_log_trade_rate_10000ms',
+    'hawkes_volume_imbalance_100ms',
+    'hawkes_count_burst_100_2000ms',
+    'hawkes_signed_burst_100_2000ms',
+    'hawkes_count_burst_500_10000ms',
+    'hawkes_count_imbalance_500ms_ETHUSDT_PERP',
+    'hawkes_log_trade_rate_500ms_ETHUSDT_PERP',
 )
 
 
 def features_for(instrument):
-    """Apply the notebook selection to this target and its other markets."""
+    """Keep the v12 selection, swapping BTC and the target's market roles.
+
+    For example, ETH's explicit cross-market signals become BTC signals in
+    an ETH model. SOL/PEPE models retain ETH as their reference market.
+    """
     if instrument not in TARGET_INSTRUMENTS:
         raise ValueError(f"Unknown target instrument: {instrument}")
-    others = [other for other in TARGET_INSTRUMENTS if other != instrument]
-    return (BASE_FEATURES + tuple(f"imbalance_{other}" for other in others)
-            + tuple(f"{kind}_{other}" for other in others if other in DYNAMIC_INSTRUMENTS
-                    for kind in ("return_500ms_bps", "imbalance_change_500ms")))
-
-
-# BTC reference list; other targets get their own ordered selection.
-FEATURES = features_for("BTCUSDT_PERP")
+    if instrument == "BTCUSDT_PERP":
+        return FEATURES
+    return tuple(name.removesuffix(instrument) + "BTCUSDT_PERP"
+                 if name.endswith(f"_{instrument}") else name for name in FEATURES)
 
 
 def build_features(book, history=None):
-    """The notebook's seven selected own-market features, in the same order.
+    """The notebook's five selected core own-market features.
 
     Sort before filtering, process every book row, and start a fresh filter
     on every call. Sampling and target alignment happen later in iter_batches.
@@ -78,7 +114,6 @@ def build_features(book, history=None):
     x = np.where(total > 0, (bid-ask) / np.where(total > 0, total, 1.), 0.)
     filtered, residual = filter_imbalance(book["ts"].to_numpy(), x, **KALMAN_PARAMS)
     core = pl.DataFrame({"ts": book["ts"], "imbalance": x,
-                         "imbalance_cubic": x**3, "imbalance_fifth": x**5,
                          "imbalance_kalman": filtered, "imbalance_residual": residual})
     regime = build_regime_features(book, history=history, **REGIME_PARAMS)
     activity = build_activity_features(book, history=history, **ACTIVITY_PARAMS)
@@ -101,28 +136,54 @@ class FittedModel:
     features: tuple = ()
 
 
+def build_market_features(data_dir, instrument, day, book, features=None):
+    """Build the complete v12 input table, also usable without target labels."""
+    root = Path(data_dir)
+    names = features_for(instrument) if features is None else tuple(features)
+    cross_names = [name for name in names if any(
+        name == f"{kind}_{other}"
+        for other in TARGET_INSTRUMENTS if other != instrument
+        for kind in ("imbalance", "return_500ms_bps", "imbalance_change_500ms"))]
+    others = [other for other in TARGET_INSTRUMENTS if other != instrument
+              and any(name.endswith(f"_{other}") for name in cross_names)]
+    extra_names = [name for name in names if name in EXTRA_FEATURE_METADATA]
+    research_names = [name for name in names if name in RESEARCH_FEATURE_METADATA]
+    hawkes_names = [name for name in names if name in HAWKES_FEATURE_METADATA]
+    known = set(BASE_FEATURES) | set(cross_names) | set(extra_names) | set(research_names) | set(hawkes_names)
+    if len(set(names)) != len(names) or not names or any(name not in known for name in names):
+        raise ValueError("Select unique known features for this instrument")
+    if not book.height:
+        return pl.DataFrame(schema={"ts": pl.Int64, **{name: pl.Float64 for name in names}})
+    if book['ts'].null_count():
+        raise ValueError("Book timestamps must not be null")
+    history = load_market_history(root, instrument, day,
+                                  window_ms=max(REGIME_PARAMS['window_ms'],
+                                                ACTIVITY_PARAMS['activity_window_ms'],
+                                                ACTIVITY_PARAMS['stability_window_ms']),
+                                  step_ms=REGIME_PARAMS['step_ms'])
+    result = build_features(book, history=history)
+    if cross_names:
+        cross = load_cross_features(root, others, day, result['ts'])
+        result = result.join(cross.select('ts', *cross_names), on='ts', how='left', validate='1:1')
+    if extra_names or research_names:
+        extra = load_research_pack(root, instrument, day, book, extra_names, research_names, history=history)
+        result = result.join(extra, on='ts', how='left', validate='1:1')
+    if hawkes_names:
+        hawkes = load_hawkes_features(root, instrument, day, book, hawkes_names)
+        result = result.join(hawkes, on='ts', how='left', validate='1:1')
+    return result.select('ts', *names)
+
+
 def _batches(data_dir, instrument, days, horizon, clip, features=None):
     root = Path(data_dir)
     names = features_for(instrument) if features is None else tuple(features)
-    others = [other for other in TARGET_INSTRUMENTS if other != instrument
-              and any(name.endswith(f"_{other}") for name in names)]
-    cross_names = [name for name in names if any(name.endswith(f"_{other}") for other in others)]
 
     def with_history(book):
-        if not book.height:
-            return build_features(book).with_columns(
-                [pl.lit(0., dtype=pl.Float64).alias(name) for name in cross_names])
         if book['ts'].null_count():
             raise ValueError("Book timestamps must not be null")
-        day = dt.datetime.fromtimestamp(int(book['ts'].min())/1000, dt.timezone.utc).date().isoformat()
-        history = load_market_history(root, instrument, day,
-                                      window_ms=max(REGIME_PARAMS['window_ms'],
-                                                    ACTIVITY_PARAMS['activity_window_ms'],
-                                                    ACTIVITY_PARAMS['stability_window_ms']),
-                                      step_ms=REGIME_PARAMS['step_ms'])
-        own = build_features(book, history=history)
-        cross = load_cross_features(root, others, day, own['ts'])
-        return own.join(cross.select('ts', *cross_names), on='ts', how='left', validate='1:1')
+        day = (dt.datetime.fromtimestamp(int(book['ts'].min())/1000, dt.timezone.utc).date().isoformat()
+               if book.height else days[0])
+        return build_market_features(root, instrument, day, book, features=names)
 
     return iter_batches(root, instrument, days, horizon, names, with_history, BOOK_COLUMNS, clip)
 

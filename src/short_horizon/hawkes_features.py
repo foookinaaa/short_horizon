@@ -9,12 +9,14 @@ import numpy as np
 import polars as pl
 from scipy.signal import lfilter
 
+from common import TARGET_INSTRUMENTS
+
 from multitable_features import _read_tail, _start, _ratio
 from regime_features import _validate_timestamps
 
 TAUS_MS = (100, 500, 2000, 10000)
 WARMUP_MS = 120_000  # Twelve longest-kernel decay constants.
-CROSS_MARKETS = ('ETHUSDT_PERP', 'SOLUSDT_PERP', '1000PEPEUSDT_PERP')
+CROSS_MARKETS = tuple(TARGET_INSTRUMENTS)
 GROUPS = {
     'btc_count': [name for tau in TAUS_MS for name in
                   (f'hawkes_count_imbalance_{tau}ms', f'hawkes_log_trade_rate_{tau}ms')],
@@ -92,12 +94,16 @@ def _states(root, market, day, grid, taus, volume=False):
 
 
 def load_hawkes_features(root, instrument, day, book, selected, coverage_records=None):
-    """Selected kernel states on the book grid, with diagnostic missingness only."""
+    """Kernel states on the target's book grid; unsuffixed names use its trades.
+
+    The legacy btc_* group names are retained for notebook compatibility.
+    Explicit market suffixes always read the named market's trades.
+    """
     selected = list(selected)
     if len(set(selected)) != len(selected) or any(n not in HAWKES_FEATURE_METADATA for n in selected):
         raise ValueError('Select unique known Hawkes features')
-    if instrument != 'BTCUSDT_PERP':
-        raise ValueError('This feature catalogue is scoped to BTCUSDT_PERP')
+    if instrument not in TARGET_INSTRUMENTS:
+        raise ValueError(f'Unknown target instrument: {instrument}')
     book = book.sort('ts')
     _validate_timestamps(book)
     grid = book['ts'].to_numpy()
