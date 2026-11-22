@@ -1,22 +1,19 @@
-r"""Final btc_500_boost_v12 setup, applied to all four target perpetuals.
+r"""Train and evaluate model_v1 with settings per currency and horizon.
 
-Fit a separate model for each instrument/horizon using the notebook's 31
-selected features and fixed CatBoost parameters. Own-market book, quote,
-trade, research and Hawkes features follow the selected instrument. Cross
-book imbalances use the other three perpetuals; ETH return/count signals
-remain the reference except for ETH models, which use BTC instead.
-Kalman resets each day; rolling features use causal previous-day history.
+Edit model_v1_config.py to change features or model parameters. BTC y_2s
+uses btc_2_boost_v12; all other models retain the original BTC 500ms setup.
+Kalman resets daily; rolling features use causal previous-day history.
 
     python src/short_horizon/model_v1.py --data-dir ./data \
         --train 2025-09-15 2026-07-14 --valid 2026-07-15 2026-09-14
 
-Defaults cover all four currencies and all three horizons. Use
---instruments BTCUSDT_PERP --horizons y_500ms for the notebook's scope.
+Defaults cover all four currencies and all three horizons.
 This script evaluates models; it does not change predict.py or save weights.
 """
 import argparse
 import datetime as dt
 from dataclasses import dataclass
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -33,99 +30,59 @@ from multitable_features import EXTRA_FEATURE_METADATA
 from research_features import RESEARCH_FEATURE_METADATA, load_research_pack
 from hawkes_features import HAWKES_FEATURE_METADATA, load_hawkes_features
 
+from model_v1_config import (
+    FEATURES, CATBOOST_PARAMS, KALMAN_PARAMS, REGIME_PARAMS, ACTIVITY_PARAMS,
+    MODEL_CONFIGS, model_config_for,
+)
+
 BASE_FEATURES = ("imbalance", "imbalance_kalman", "imbalance_residual",
                  "volatility_60s_bps", "mid_change_rate_60s")
 BOOK_COLUMNS = ("ts", "bid_qty", "ask_qty", "bid_px", "ask_px") + tuple(
     f"{side}_v{i:02d}" for side in ("bid", "ask") for i in range(1, 12))
 CLIP_QUANTILES = (.001, .999)
 MIN_DAILY_PAIRS = 10_000
-KALMAN_PARAMS = dict(q=.3, r=1., initial_variance=1., step_ms=500.)
-REGIME_PARAMS = dict(window_ms=60_000, min_returns=100, step_ms=500)
-ACTIVITY_PARAMS = dict(activity_window_ms=60_000, min_pairs=100,
-                      stability_window_ms=5_000, min_observations=8, step_ms=500)
-CATBOOST_PARAMS = dict(
-    iterations=600, learning_rate=0.026359847572268943, depth=7,
-    grow_policy="Depthwise", min_data_in_leaf=438, l2_leaf_reg=0.12968438578745126,
-    loss_function="RMSE", random_seed=42, thread_count=4,
-    use_best_model=False, verbose=False, allow_writing_files=False,
-    random_strength=1.9997901092199892, rsm=0.9021441658600717,
-)
 
-# Frozen BTC reference selection from the final v12 notebook.
-FEATURES = (
-    'imbalance',
-    'imbalance_kalman',
-    'imbalance_residual',
-    'volatility_60s_bps',
-    'mid_change_rate_60s',
-    'depth_imbalance_1',
-    'microprice_offset_bps',
-    'trade_vwap_gap_500ms_bps',
-    'return_100ms_bps',
-    'return_500ms_bps',
-    'imbalance_ETHUSDT_PERP',
-    'imbalance_SOLUSDT_PERP',
-    'imbalance_1000PEPEUSDT_PERP',
-    'return_500ms_bps_ETHUSDT_PERP',
-    'realized_vol_30s_bps',
-    'depth_imbalance_2',
-    'depth_divergence_1_11',
-    'depth_change_500ms',
-    'trade_flow_100ms',
-    'vwap_gap_100ms_bps',
-    'vwap_gap_2s_bps',
-    'log_trade_count_500ms',
-    'hawkes_count_imbalance_100ms',
-    'hawkes_log_trade_rate_100ms',
-    'hawkes_log_trade_rate_10000ms',
-    'hawkes_volume_imbalance_100ms',
-    'hawkes_count_burst_100_2000ms',
-    'hawkes_signed_burst_100_2000ms',
-    'hawkes_count_burst_500_10000ms',
-    'hawkes_count_imbalance_500ms_ETHUSDT_PERP',
-    'hawkes_log_trade_rate_500ms_ETHUSDT_PERP',
-)
+def features_for(instrument, horizon="y_500ms"):
+    """Ordered input features for one currency and horizon."""
+    return tuple(model_config_for(instrument, horizon)["features"])
 
 
-def features_for(instrument):
-    """Keep the v12 selection, swapping BTC and the target's market roles.
-
-    For example, ETH's explicit cross-market signals become BTC signals in
-    an ETH model. SOL/PEPE models retain ETH as their reference market.
-    """
-    if instrument not in TARGET_INSTRUMENTS:
-        raise ValueError(f"Unknown target instrument: {instrument}")
-    if instrument == "BTCUSDT_PERP":
-        return FEATURES
-    return tuple(name.removesuffix(instrument) + "BTCUSDT_PERP"
-                 if name.endswith(f"_{instrument}") else name for name in FEATURES)
+CORE_FEATURES = (*BASE_FEATURES, "imbalance_cubic", "imbalance_fifth",
+                 "spread_bps", "log_total_qty", "imbalance_std_5s")
 
 
-def build_features(book, history=None):
-    """The notebook's five selected core own-market features.
+def build_features(book, history=None, *, config=None, features=BASE_FEATURES):
+    """Build core own-market features with the selected preprocessing settings.
 
     Sort before filtering, process every book row, and start a fresh filter
     on every call. Sampling and target alignment happen later in iter_batches.
     """
+    config = config or dict(kalman_params=KALMAN_PARAMS, regime_params=REGIME_PARAMS,
+                            activity_params=ACTIVITY_PARAMS)
     book = book.sort("ts")
     bid = book["bid_qty"].to_numpy().astype("float64")
     ask = book["ask_qty"].to_numpy().astype("float64")
     total = bid + ask
     x = np.where(total > 0, (bid-ask) / np.where(total > 0, total, 1.), 0.)
-    filtered, residual = filter_imbalance(book["ts"].to_numpy(), x, **KALMAN_PARAMS)
-    core = pl.DataFrame({"ts": book["ts"], "imbalance": x,
+    filtered, residual = filter_imbalance(book["ts"].to_numpy(), x, **config["kalman_params"])
+    core = pl.DataFrame({"ts": book["ts"], "imbalance": x, "imbalance_cubic": x**3, "imbalance_fifth": x**5,
                          "imbalance_kalman": filtered, "imbalance_residual": residual})
-    regime = build_regime_features(book, history=history, **REGIME_PARAMS)
-    activity = build_activity_features(book, history=history, **ACTIVITY_PARAMS)
+    regime = build_regime_features(book, history=history, **config["regime_params"])
+    activity = build_activity_features(book, history=history, **config["activity_params"])
     return (core.join(regime, on="ts", how="left", validate="1:1")
             .join(activity, on="ts", how="left", validate="1:1")
-            .sort("ts").select("ts", *BASE_FEATURES))
+            .sort("ts").select("ts", *features))
 
 
-def make_model(seed=42, threads=4):
-    if threads < 1:
-        raise ValueError("threads must be positive")
-    return CatBoostRegressor(**{**CATBOOST_PARAMS, "random_seed": seed, "thread_count": threads})
+def make_model(seed=None, threads=None, params=None):
+    settings = dict(CATBOOST_PARAMS if params is None else params)
+    if seed is not None:
+        settings["random_seed"] = seed
+    if threads is not None:
+        if threads < 1:
+            raise ValueError("threads must be positive")
+        settings["thread_count"] = threads
+    return CatBoostRegressor(**settings)
 
 
 @dataclass
@@ -134,12 +91,15 @@ class FittedModel:
     clip: tuple
     fit_rows: int
     features: tuple = ()
+    config: dict | None = None
 
 
-def build_market_features(data_dir, instrument, day, book, features=None):
+def build_market_features(data_dir, instrument, day, book, features=None, *,
+                          horizon="y_500ms", config=None):
     """Build the complete v12 input table, also usable without target labels."""
     root = Path(data_dir)
-    names = features_for(instrument) if features is None else tuple(features)
+    config = model_config_for(instrument, horizon) if config is None else config
+    names = tuple(config["features"] if features is None else features)
     cross_names = [name for name in names if any(
         name == f"{kind}_{other}"
         for other in TARGET_INSTRUMENTS if other != instrument
@@ -149,19 +109,21 @@ def build_market_features(data_dir, instrument, day, book, features=None):
     extra_names = [name for name in names if name in EXTRA_FEATURE_METADATA]
     research_names = [name for name in names if name in RESEARCH_FEATURE_METADATA]
     hawkes_names = [name for name in names if name in HAWKES_FEATURE_METADATA]
-    known = set(BASE_FEATURES) | set(cross_names) | set(extra_names) | set(research_names) | set(hawkes_names)
+    known = set(CORE_FEATURES) | set(cross_names) | set(extra_names) | set(research_names) | set(hawkes_names)
     if len(set(names)) != len(names) or not names or any(name not in known for name in names):
         raise ValueError("Select unique known features for this instrument")
     if not book.height:
         return pl.DataFrame(schema={"ts": pl.Int64, **{name: pl.Float64 for name in names}})
     if book['ts'].null_count():
         raise ValueError("Book timestamps must not be null")
+    regime, activity = config["regime_params"], config["activity_params"]
     history = load_market_history(root, instrument, day,
-                                  window_ms=max(REGIME_PARAMS['window_ms'],
-                                                ACTIVITY_PARAMS['activity_window_ms'],
-                                                ACTIVITY_PARAMS['stability_window_ms']),
-                                  step_ms=REGIME_PARAMS['step_ms'])
-    result = build_features(book, history=history)
+                                  window_ms=max(regime['window_ms'],
+                                                activity['activity_window_ms'],
+                                                activity['stability_window_ms']),
+                                  step_ms=regime['step_ms'])
+    result = build_features(book, history=history, config=config,
+                            features=[name for name in names if name in CORE_FEATURES])
     if cross_names:
         cross = load_cross_features(root, others, day, result['ts'])
         result = result.join(cross.select('ts', *cross_names), on='ts', how='left', validate='1:1')
@@ -174,21 +136,23 @@ def build_market_features(data_dir, instrument, day, book, features=None):
     return result.select('ts', *names)
 
 
-def _batches(data_dir, instrument, days, horizon, clip, features=None):
+def _batches(data_dir, instrument, days, horizon, clip, features=None, *, config=None):
     root = Path(data_dir)
-    names = features_for(instrument) if features is None else tuple(features)
+    config = model_config_for(instrument, horizon) if config is None else config
+    names = tuple(config["features"] if features is None else features)
 
     def with_history(book):
         if book['ts'].null_count():
             raise ValueError("Book timestamps must not be null")
         day = (dt.datetime.fromtimestamp(int(book['ts'].min())/1000, dt.timezone.utc).date().isoformat()
                if book.height else days[0])
-        return build_market_features(root, instrument, day, book, features=names)
+        return build_market_features(root, instrument, day, book, features=names,
+                                     horizon=horizon, config=config)
 
     return iter_batches(root, instrument, days, horizon, names, with_history, BOOK_COLUMNS, clip)
 
 
-def fit(data_dir, instrument, train, horizons=None, max_fit_rows=500_000, seed=42, threads=4):
+def fit(data_dir, instrument, train, horizons=None, max_fit_rows=500_000, seed=None, threads=None):
     """Return {horizon: FittedModel}, using a fresh notebook model per target.
 
     Clipping limits are estimated from this instrument's training targets
@@ -203,15 +167,20 @@ def fit(data_dir, instrument, train, horizons=None, max_fit_rows=500_000, seed=4
     if max_fit_rows < len(days):
         raise ValueError("max_fit_rows must allow at least one row per training day")
     fitted = {}
-    names = features_for(instrument)
     for h in horizons:
+        config = model_config_for(instrument, h)
+        names = tuple(config["features"])
+        estimator = make_model(seed, threads, params=config["catboost_params"])
+        config["catboost_params"] = estimator.get_params()
+        config["features"] = names
+        sample_seed = config["catboost_params"].get("random_seed", 42)
         clip = estimate_clip(Path(data_dir), instrument, days, h, CLIP_QUANTILES)
         model, n_rows = fit_model(
-            make_model(seed, threads),
-            _batches(data_dir, instrument, days, h, clip, features=names),
-            n_days=len(days), max_fit_rows=max_fit_rows, seed=seed,
+            estimator,
+            _batches(data_dir, instrument, days, h, clip, features=names, config=config),
+            n_days=len(days), max_fit_rows=max_fit_rows, seed=sample_seed,
         )
-        fitted[h] = FittedModel(model, clip, n_rows, names)
+        fitted[h] = FittedModel(model, clip, n_rows, names, deepcopy(config))
     return fitted
 
 
@@ -223,7 +192,8 @@ def score(data_dir, instrument, valid, fitted):
         daily = evaluate_model(
             result.model,
             _batches(data_dir, instrument, days, h, result.clip,
-                     features=result.features or features_for(instrument)),
+                     features=result.features or features_for(instrument, h),
+                     config=result.config),
             min_pairs=MIN_DAILY_PAIRS,
         )
         values = daily["correlation"].to_numpy()
@@ -240,8 +210,8 @@ def main():
     ap.add_argument("--horizons", nargs="+", choices=HORIZONS, default=HORIZONS)
     ap.add_argument("--max-fit-rows", type=int, default=500_000,
                     help="Training-row cap per model; sampled across training days (default: 500000)")
-    ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--threads", type=int, default=4, help="CatBoost threads (default: 4)")
+    ap.add_argument("--seed", type=int, default=None, help="Override each model's configured seed")
+    ap.add_argument("--threads", type=int, default=None, help="Override each model's configured thread count")
     args = ap.parse_args()
     try:
         days = day_range(*args.train)
@@ -250,7 +220,7 @@ def main():
         ap.error(str(error))
     if args.train[1] >= args.valid[0]:
         ap.error("Training must end before validation starts")
-    if args.max_fit_rows < len(days) or args.threads < 1:
+    if args.max_fit_rows < len(days) or (args.threads is not None and args.threads < 1):
         ap.error("Need positive threads and at least one allowed fit row per training day")
     if len(set(args.instruments)) != len(args.instruments) or len(set(args.horizons)) != len(args.horizons):
         ap.error("Instrument and horizon selections must not contain duplicates")

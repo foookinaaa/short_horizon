@@ -19,8 +19,8 @@ from experiments import DayBatch, evaluate_model, fit_model
 NOTEBOOK = Path(__file__).resolve().parents[1] / 'src/short_horizon/notebooks/btc/500ms/btc_500_boost_v11.ipynb'
 
 
-def tuning_scope():
-    notebook = json.loads(NOTEBOOK.read_text())
+def tuning_scope(notebook_path=NOTEBOOK):
+    notebook = json.loads(notebook_path.read_text())
     cells = [''.join(cell['source']) for cell in notebook['cells']]
     scope = dict(np=np, pl=pl, Path=Path, DayBatch=DayBatch,
                  evaluate_model=evaluate_model, display=lambda value: None,
@@ -28,19 +28,21 @@ def tuning_scope():
     config = ast.parse(cells[1])
     base = next(node for node in config.body if isinstance(node, ast.Assign)
                 and any(isinstance(t, ast.Name) and t.id == 'BASE_CATBOOST_PARAMS' for t in node.targets))
-    exec(compile(ast.Module(body=[base], type_ignores=[]), str(NOTEBOOK), 'exec'), scope)
+    exec(compile(ast.Module(body=[base], type_ignores=[]), str(notebook_path), 'exec'), scope)
     scope['make_model'] = lambda params=None: CatBoostRegressor(**scope.get('CATBOOST_PARAMS', scope['BASE_CATBOOST_PARAMS']) if params is None else params)
     prep = next(source for source in cells if 'class _SaveTrainingSample:' in source)
     search = next(source for source in cells if 'def optuna_objective(' in source)
     for source in [prep, search]:
         nodes = [node for node in ast.parse(source).body if isinstance(node, (ast.FunctionDef, ast.ClassDef))]
-        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(NOTEBOOK), 'exec'), scope)
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(notebook_path), 'exec'), scope)
     return scope, search
 
 
 class NotebookOptunaTests(unittest.TestCase):
+    notebook = NOTEBOOK
+
     def test_two_real_catboost_trials_and_best_parameter_handoff(self):
-        scope, search = tuning_scope()
+        scope, search = tuning_scope(self.notebook)
         rng = np.random.default_rng(12)
         with tempfile.TemporaryDirectory() as temporary:
             prepared = []
@@ -86,7 +88,7 @@ class NotebookOptunaTests(unittest.TestCase):
             self.assertEqual(scope['CATBOOST_PARAMS'], scope['BASE_CATBOOST_PARAMS'])
 
     def test_pruning_and_empty_folds(self):
-        scope, _ = tuning_scope()
+        scope, _ = tuning_scope(self.notebook)
         scope['optuna_folds'] = []
         trial = optuna.trial.FixedTrial({
             'iterations': 150, 'learning_rate': .05, 'depth': 4,
@@ -115,6 +117,42 @@ class NotebookOptunaTests(unittest.TestCase):
                          evaluate_model=lambda *args: pl.DataFrame({'correlation': [.1, .3]}))
             with self.assertRaises(optuna.TrialPruned):
                 scope['optuna_objective'](PrunedTrial())
+
+
+class Notebook2sOptunaTests(NotebookOptunaTests):
+    notebook = NOTEBOOK.parents[1] / '2s/btc_2_boost_v11.ipynb'
+
+    def test_reference_search_space_and_2s_configuration(self):
+        reference = self.notebook.with_name('btc_500_boost_v11.ipynb')
+        actual = json.loads(self.notebook.read_text())
+        expected = json.loads(reference.read_text())
+        def assignments(book):
+            tree = ast.parse(''.join(book['cells'][1]['source']))
+            return {t.id:n.value for n in tree.body if isinstance(n,ast.Assign)
+                    for t in n.targets if isinstance(t,ast.Name)}
+        a,b = assignments(actual), assignments(expected)
+        self.assertEqual(ast.literal_eval(a['TARGET']), 'y_2s')
+        self.assertEqual(ast.unparse(a['KALMAN_PARAMS']),
+                         'dict(q=0.1, r=1.0, initial_variance=1.0, step_ms=500.0)')
+        self.assertFalse(ast.literal_eval(a['RUN_TEST']))
+        for name in ('BASE_CATBOOST_PARAMS','OPTUNA_N_TRIALS','OPTUNA_TIMEOUT_SECONDS',
+                     'OPTUNA_PRUNING','OPTUNA_CACHE_PARENT','RUN_OPTUNA'):
+            self.assertEqual(ast.dump(a[name]), ast.dump(b[name]))
+        for marker in ('def suggest_catboost_params(', 'def optuna_objective(',
+                       'class _SaveTrainingSample:'):
+            find = lambda book: next(''.join(c['source']) for c in book['cells']
+                                     if marker in ''.join(c['source']))
+            self.assertEqual(find(actual),find(expected))
+        scope = {'CATBOOST_PARAMS': {'iterations': 7, 'depth': 3}}
+        from catboost import CatBoostRegressor
+        scope['CatBoostRegressor'] = CatBoostRegressor
+        definitions = next(''.join(c['source']) for c in actual['cells']
+                           if 'def make_model(' in ''.join(c['source']))
+        node = next(n for n in ast.parse(definitions).body if isinstance(n,ast.FunctionDef)
+                    and n.name=='make_model')
+        exec(compile(ast.Module(body=[node],type_ignores=[]),str(self.notebook),'exec'),scope)
+        self.assertEqual(scope['make_model']().get_params(),{**scope['CATBOOST_PARAMS'],'loss_function':'RMSE'})
+        self.assertEqual(scope['make_model']({'iterations': 9}).get_params(),{'iterations': 9,'loss_function':'RMSE'})
 
 
 if __name__ == '__main__':
