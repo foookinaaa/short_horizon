@@ -1,6 +1,6 @@
 # BTC 2 s v12: features from most to least important
 
-41 active features from [btc_2_boost_v12.ipynb](btc_2_boost_v12.ipynb), ordered by its saved SHAP table. Commented-out features are not included.
+36 active features from [btc_2_boost_v12.ipynb](btc_2_boost_v12.ipynb), ordered by its saved SHAP table. Commented-out candidates are not included.
 
 ## What the model predicts
 
@@ -15,9 +15,9 @@ y_2s(t) = ln(mid(t + 2010 ms) / mid(t + 10 ms))
 
 ## What importance means
 
-The order and numbers below come from the notebook's saved validation SHAP results: 300 examples per fold, 900 in total. Importance is the average size of a feature's contribution to the predicted return, in bps. The percentage is its share of total absolute contributions.
+The order and numbers below come from the notebook's saved validation permutation SHAP results: 300 examples per fold, 900 in total. Each fold uses 32 background examples drawn only from its training sample and 16 random feature orders paired with their reverses. Importance is the mean absolute contribution to the predicted return in bps; the percentage is its share of total absolute contributions.
 
-A larger value means the model used the feature more in these examples. It does not say whether increasing the feature raises or lowers the prediction, or how much removing it would change validation quality.
+Importance measures model use, not the gain from adding a feature. Correlated inputs can share attribution. The notebook's beeswarm and dependence plots show contribution direction and shape, and reconstruction is checked for every explained row.
 
 ## Terms used below
 
@@ -30,7 +30,7 @@ A larger value means the model used the feature more in these examples. It does 
 
 For trade features, “buy trades” means trades started by buyers accepting the sell price; “sell trades” means trades started by sellers accepting the buy price. This tells us which side acted first—every trade still has both a buyer and a seller.
 
-In the formulas, `I` is BTC's imbalance at the best prices, `D1` is its imbalance in bucket 1, and `D11` is its imbalance across all 11 buckets. `m` means the current mid.
+In the formulas, `I` is BTC's imbalance at the best prices and `D1` is its imbalance in bucket 1. `m` means the current mid.
 
 ## How the Hawkes features work
 
@@ -45,31 +45,23 @@ weighted rate = sum(trade count × weight) × 1000 / tau_ms
 
 `tau_ms` is the time scale in the name. After that much time, a bar keeps about 37% of its original weight. Data comes in 100 ms trade summaries, so trades in the same summary get the same age.
 
-The descriptions use two short names:
+The descriptions use three short names:
 
 ```text
 H_tau = (weighted buy count - weighted sell count)
         / (weighted buy count + weighted sell count)
 L_tau = ln(1 + weighted buy rate + weighted sell rate)
+U_tau = (weighted buy volume - weighted sell volume)
+        / (weighted buy volume + weighted sell volume)
 ```
 
-`H` measures direction by number of trades; `L` measures how busy trading is. These use fixed weights; the code does not fit a separate Hawkes model.
+`H` measures direction by number of trades, `L` measures how busy trading is, and `U` measures direction by traded amount. These use fixed weights; the code does not fit a separate Hawkes model.
 
 ## Feature explanations
 
-### 1. `imbalance`
+### 1. `microprice_offset_bps`
 
-Importance: **0.040484 bps** (10.90645% of total).
-
-Whether more BTC is waiting to buy or sell at the best prices.
-
-**Calculation:** `I = (bid_qty - ask_qty) / (bid_qty + ask_qty)`.
-
-**Meaning:** For 6 BTC waiting at the best buy price and 2 BTC at the best sell price, `I = 0.5`. Positive means more waiting to buy; negative means more waiting to sell. Uses only the best prices, rather than a whole price band.
-
-### 2. `microprice_offset_bps`
-
-Importance: **0.038142 bps** (10.275709% of total).
+Importance: **0.077196 bps** (16.426814% of total).
 
 How the amounts waiting at the best buy and sell prices shift a weighted price away from the mid.
 
@@ -79,9 +71,19 @@ How the amounts waiting at the best buy and sell prices shift a weighted price a
 
 **Meaning:** More BTC waiting at the best buy price makes the value positive. More waiting at the best sell price makes it negative. A wider gap between the best prices makes the effect larger.
 
+### 2. `imbalance`
+
+Importance: **0.070475 bps** (14.996566% of total).
+
+Whether more BTC is waiting to buy or sell at the best prices.
+
+**Calculation:** `I = (bid_qty - ask_qty) / (bid_qty + ask_qty)`.
+
+**Meaning:** For 6 BTC waiting at the best buy price and 2 BTC at the best sell price, `I = 0.5`. Positive means more waiting to buy; negative means more waiting to sell. Uses only the best prices, rather than a whole price band.
+
 ### 3. `depth_imbalance_1`
 
-Importance: **0.022139 bps** (5.964427% of total).
+Importance: **0.027893 bps** (5.935378% of total).
 
 Whether there is more money waiting to buy or sell very close to the current price.
 
@@ -89,19 +91,9 @@ Whether there is more money waiting to buy or sell very close to the current pri
 
 **Meaning:** Compare the USDT value of buy and sell orders in the closest price band. For 300,000 USDT of buy orders and 100,000 USDT of sell orders, the value is `0.5`. Positive means more buy orders; negative means more sell orders.
 
-### 4. `imbalance_residual`
+### 4. `depth_imbalance_2`
 
-Importance: **0.018558 bps** (4.999556% of total).
-
-How far the current BTC imbalance is from its smoothed value.
-
-**Calculation:** `I - imbalance_kalman`.
-
-**Meaning:** Positive means the current buy/sell balance is more tilted toward buying than its smoothed value. Negative means more tilted toward selling. See `imbalance_kalman` for the smoothing calculation.
-
-### 5. `depth_imbalance_2`
-
-Importance: **0.017904 bps** (4.823456% of total).
+Importance: **0.018739 bps** (3.987582% of total).
 
 Whether there is more money waiting to buy or sell across the two closest price bands.
 
@@ -109,29 +101,9 @@ Whether there is more money waiting to buy or sell across the two closest price 
 
 **Meaning:** Like `depth_imbalance_1`, but covers a wider area around the current price. Positive means more buy orders by USDT value; negative means more sell orders.
 
-### 6. `imbalance_ETHUSDT_PERP`
+### 5. `venue_imbalance_BTCUSDC_SPOT`
 
-Importance: **0.017444 bps** (4.699555% of total).
-
-Whether more ETH is waiting to buy or sell at ETH’s best prices.
-
-**Calculation:** `(ETH_bid_qty - ETH_ask_qty) / (ETH_bid_qty + ETH_ask_qty)`.
-
-**Meaning:** Positive means more ETH waiting to buy; negative means more waiting to sell. Uses ETH’s book at the same time as the BTC prediction.
-
-### 7. `vwap_gap_100ms_bps`
-
-Importance: **0.013518 bps** (3.641808% of total).
-
-How the average BTC trade price over the last 100 ms compares with the current mid.
-
-**Calculation:** `10,000 × ln(VWAP_last_100ms / mid)`.
-
-**Meaning:** Positive means recent trades happened above the current mid on average; negative means below. Larger trades count more in the average. No trades gives zero.
-
-### 8. `venue_imbalance_BTCUSDC_SPOT`
-
-Importance: **0.01217 bps** (3.278739% of total).
+Importance: **0.018431 bps** (3.92203% of total).
 
 Whether more BTC is waiting to buy or sell at the best prices in the BTC/USDC spot market.
 
@@ -139,9 +111,39 @@ Whether more BTC is waiting to buy or sell at the best prices in the BTC/USDC sp
 
 **Meaning:** Positive means more BTC waiting to buy; negative means more waiting to sell. Uses the spot book at exactly the BTC prediction time. The ratio does not need a USDC-to-USDT conversion.
 
-### 9. `deviation_5s__depth_imbalance_1`
+### 6. `imbalance_ETHUSDT_PERP`
 
-Importance: **0.010611 bps** (2.858701% of total).
+Importance: **0.017958 bps** (3.821272% of total).
+
+Whether more ETH is waiting to buy or sell at ETH’s best prices.
+
+**Calculation:** `(ETH_bid_qty - ETH_ask_qty) / (ETH_bid_qty + ETH_ask_qty)`.
+
+**Meaning:** Positive means more ETH waiting to buy; negative means more waiting to sell. Uses ETH’s book at the same time as the BTC prediction.
+
+### 7. `imbalance_residual`
+
+Importance: **0.015601 bps** (3.319809% of total).
+
+How far the current BTC imbalance is from its smoothed value.
+
+**Calculation:** `I - imbalance_kalman`. The smoother uses the 2 s notebook's fixed parameters: `q = 0.1`, `r = 1`, and initial variance `P = 1`.
+
+Start each day with `smoothed = I` and `P = 1`. For each following observation:
+
+```text
+P = previous_P + 0.1 × elapsed_ms / 500
+weight = P / (P + 1)
+smoothed = previous_smoothed + weight × (I - previous_smoothed)
+P = (1 - weight) × P
+imbalance_residual = I - smoothed
+```
+
+**Meaning:** Positive means the current buy/sell balance is more tilted toward buying than its smoothed value. Negative means more tilted toward selling. A longer gap increases the weight given to the next observation. The smoother uses only current and past observations and restarts each day. `imbalance_kalman` is calculated to form this residual but is not a separate active model input.
+
+### 8. `deviation_5s__depth_imbalance_1`
+
+Importance: **0.014739 bps** (3.136255% of total).
 
 How the current balance of nearby BTC buy/sell orders differs from its average over the last 5 seconds.
 
@@ -149,39 +151,29 @@ How the current balance of nearby BTC buy/sell orders differs from its average o
 
 **Meaning:** Positive means the nearby order balance is more tilted toward buying than usual over these 5 seconds. For a current balance of `0.6` and a recent average of `0.2`, the value is `0.4`.
 
-### 10. `depth_change_500ms`
+### 9. `vwap_gap_100ms_bps`
 
-Importance: **0.010208 bps** (2.749975% of total).
+Importance: **0.012885 bps** (2.741904% of total).
 
-How the balance of nearby BTC buy/sell orders changed over the last 500 ms.
+How the average BTC trade price over the last 100 ms compares with the current mid.
 
-**Calculation:** `D1_now - D1_500ms_ago`.
+**Calculation:** `10,000 × ln(VWAP_last_100ms / mid)`.
 
-**Meaning:** Positive means the balance moved toward buying; negative means toward selling. For example, moving from `-0.2` to `0.3` gives `+0.5`.
+**Meaning:** Positive means recent trades happened above the current mid on average; negative means below. Larger trades count more in the average. No trades gives zero.
 
-### 11. `imbalance_1000PEPEUSDT_PERP`
+### 10. `deviation_5s__trade_vwap_gap_500ms_bps`
 
-Importance: **0.008953 bps** (2.411918% of total).
+Importance: **0.011038 bps** (2.348701% of total).
 
-Whether more 1000PEPE contracts are waiting to buy or sell at the best prices.
+How the current 500 ms VWAP gap differs from its own recent average.
 
-**Calculation:** `(PEPE_bid_qty - PEPE_ask_qty) / (PEPE_bid_qty + PEPE_ask_qty)`.
+**Calculation:** `trade_vwap_gap_500ms_bps_now - mean(trade_vwap_gap_500ms_bps over the last 5 seconds)`, requiring at least 5 observations.
 
-**Meaning:** Positive means more waiting to buy; negative means more waiting to sell. Uses the `1000PEPEUSDT_PERP` book at the same time as the BTC prediction.
+**Meaning:** Positive means recent trades are priced higher relative to the current mid than this gap usually was over the last 5 seconds. For a current gap of `0.7 bps` and a recent average of `0.2 bps`, the value is `0.5 bps`.
 
-### 12. `trade_flow_100ms`
+### 11. `depth_ring_2_4`
 
-Importance: **0.00887 bps** (2.389636% of total).
-
-Whether buyer-started or seller-started BTC trades had more volume in the last 100 ms.
-
-**Calculation:** `(buy_volume - sell_volume) / (buy_volume + sell_volume)` over the last 100 ms.
-
-**Meaning:** For 3 BTC of buy trades and 1 BTC of sell trades, the value is `0.5`. Positive means more buy volume; negative means more sell volume. No trades gives zero.
-
-### 13. `depth_ring_2_4`
-
-Importance: **0.008603 bps** (2.317659% of total).
+Importance: **0.010938 bps** (2.327422% of total).
 
 Whether there is more money waiting to buy or sell in price bands 2 through 4.
 
@@ -193,129 +185,9 @@ Whether there is more money waiting to buy or sell in price bands 2 through 4.
 
 **Meaning:** Looks just outside the closest price band: bucket 1 is excluded. Positive means more buy orders by USDT value; negative means more sell orders.
 
-### 14. `depth_divergence_1_11`
+### 12. `trade_vwap_gap_500ms_bps`
 
-Importance: **0.008474 bps** (2.283005% of total).
-
-How the balance of nearby buy/sell orders differs from the balance across all stored price bands.
-
-**Calculation:** `D1 - D11`.
-
-**Meaning:** Positive means orders closest to the price are more tilted toward buying than orders across all 11 bands. For `D1 = 0.6` and `D11 = -0.2`, the difference is `0.8`.
-
-### 15. `imbalance_SOLUSDT_PERP`
-
-Importance: **0.007999 bps** (2.15501% of total).
-
-Whether more SOL is waiting to buy or sell at SOL’s best prices.
-
-**Calculation:** `(SOL_bid_qty - SOL_ask_qty) / (SOL_bid_qty + SOL_ask_qty)`.
-
-**Meaning:** Positive means more SOL waiting to buy; negative means more waiting to sell. Uses SOL’s book at the same time as the BTC prediction.
-
-### 16. `sampled_ofi_1s`
-
-Importance: **0.007665 bps** (2.064988% of total).
-
-Whether changes in the best buy/sell prices and their order sizes suggest buying or selling pressure during the last second.
-
-**Calculation:** For each pair of consecutive observed quotes, calculate:
-
-```text
-flow = (new_bid_qty if new_bid_price >= old_bid_price else 0)
-     - (old_bid_qty if new_bid_price <= old_bid_price else 0)
-     - (new_ask_qty if new_ask_price <= old_ask_price else 0)
-     + (old_ask_qty if new_ask_price >= old_ask_price else 0)
-
-feature = sum(flow over the last second)
-          / average(bid_qty + ask_qty over observed quotes in that second)
-```
-
-**Meaning:** Positive suggests pressure toward higher prices; negative suggests pressure toward lower prices. At unchanged prices, it measures changes in waiting order sizes. It uses snapshots, so it cannot tell exactly which individual orders were added, cancelled or filled.
-
-### 17. `venue_return_500ms_bps_BTCUSD1_SPOT`
-
-Importance: **0.006944 bps** (1.870793% of total).
-
-The price change over the last 500 ms in the BTC/USD1 spot market.
-
-**Calculation:** `10,000 × ln(BTCUSD1_mid_now / BTCUSD1_mid_500ms_ago)`.
-
-**Meaning:** Positive means BTC rose against USD1; negative means it fell. Both book observations must exist at exactly the requested times. This is a return within the same market, so no conversion to USDT is made.
-
-### 18. `return_500ms_bps`
-
-Importance: **0.006671 bps** (1.797091% of total).
-
-BTC’s price change over the last 500 ms.
-
-**Calculation:** `10,000 × ln(mid_now / mid_500ms_ago)`.
-
-**Meaning:** Positive means BTC rose; negative means it fell. Uses the latest available quote at or before each time.
-
-### 19. `venue_imbalance_SOLUSDT_SPOT`
-
-Importance: **0.006457 bps** (1.73952% of total).
-
-Whether more SOL is waiting to buy or sell at the best prices in the SOL/USDT spot market.
-
-**Calculation:** `(SOL_spot_bid_qty - SOL_spot_ask_qty) / (SOL_spot_bid_qty + SOL_spot_ask_qty)`.
-
-**Meaning:** Positive means more SOL waiting to buy; negative means more waiting to sell. Uses the spot book at exactly the BTC prediction time. This is separate from the SOL perpetual imbalance.
-
-### 20. `deviation_5s__trade_vwap_gap_500ms_bps`
-
-Importance: **0.006384 bps** (1.719945% of total).
-
-How the current 500 ms VWAP gap differs from its own recent average.
-
-**Calculation:** `trade_vwap_gap_500ms_bps_now - mean(trade_vwap_gap_500ms_bps over the last 5 seconds)`, requiring at least 5 observations.
-
-**Meaning:** Positive means recent trades are priced higher relative to the current mid than this gap usually was over the last 5 seconds. For a current gap of `0.7 bps` and a recent average of `0.2 bps`, the value is `0.5 bps`.
-
-### 21. `hawkes_count_imbalance_500ms`
-
-Importance: **0.006343 bps** (1.7089% of total).
-
-Whether recent BTC trades are mostly buy trades or sell trades, giving newer trades more weight.
-
-**Calculation:** BTC `H_500` from the Hawkes formulas above.
-
-**Meaning:** Positive means more buy trades; negative means more sell trades. It counts trades rather than their size. The 500 ms time scale reacts more slowly than a 100 ms version; older trades fade gradually.
-
-### 22. `spot_basis_bps_BTCFDUSD_SPOT`
-
-Importance: **0.006292 bps** (1.694993% of total).
-
-How the BTC/FDUSD spot price compares with the BTC/USDT perpetual price after converting FDUSD to USDT.
-
-**Calculation:** `10,000 × ln((BTCFDUSD_spot_mid × FDUSDUSDT_mid) / BTC_perpetual_mid)`.
-
-**Meaning:** Positive means the converted spot price is above the perpetual price; negative means below. The conversion uses the latest allowed FDUSD/USDT quote available at or before the prediction time.
-
-### 23. `mid_change_rate_60s`
-
-Importance: **0.005668 bps** (1.526884% of total).
-
-How often BTC’s mid changed during the last minute.
-
-**Calculation:** `number of 500 ms intervals with a price change / number of valid 500 ms intervals` over the last 60 seconds.
-
-**Meaning:** `0.8` means the price changed in 80% of the checked intervals. It measures how often the price moves, regardless of the size or direction. Requires at least 100 valid intervals.
-
-### 24. `relative_return_eth_btc_2s_bps`
-
-Importance: **0.005629 bps** (1.516373% of total).
-
-How much ETH outperformed or underperformed BTC over the last 2 seconds.
-
-**Calculation:** `ETH_return_last_2s_bps - BTC_return_last_2s_bps`, where each return is `10,000 × ln(mid_now / mid_2s_ago)`.
-
-**Meaning:** Positive means ETH rose more, or fell less, than BTC. If ETH gained `3 bps` and BTC gained `1 bp`, the feature is `+2 bps`. Uses perpetual book prices at exact current and past timestamps.
-
-### 25. `trade_vwap_gap_500ms_bps`
-
-Importance: **0.005352 bps** (1.441925% of total).
+Importance: **0.009957 bps** (2.118726% of total).
 
 How the average BTC trade price over the last 500 ms compares with the current mid.
 
@@ -323,9 +195,39 @@ How the average BTC trade price over the last 500 ms compares with the current m
 
 **Meaning:** Positive means recent trades averaged above the current mid; negative means below. Larger trades have more weight. A VWAP about 0.01% above mid gives roughly +1 bp. No trades gives zero.
 
-### 26. `imbalance_change_500ms_ETHUSDT_PERP`
+### 13. `depth_change_500ms`
 
-Importance: **0.005152 bps** (1.387928% of total).
+Importance: **0.009939 bps** (2.114925% of total).
+
+How the balance of nearby BTC buy/sell orders changed over the last 500 ms.
+
+**Calculation:** `D1_now - D1_500ms_ago`.
+
+**Meaning:** Positive means the balance moved toward buying; negative means toward selling. For example, moving from `-0.2` to `0.3` gives `+0.5`.
+
+### 14. `spot_basis_bps_BTCFDUSD_SPOT`
+
+Importance: **0.009588 bps** (2.040256% of total).
+
+How the BTC/FDUSD spot price compares with the BTC/USDT perpetual price after converting FDUSD to USDT.
+
+**Calculation:** `10,000 × ln((BTCFDUSD_spot_mid × FDUSDUSDT_mid) / BTC_perpetual_mid)`.
+
+**Meaning:** Positive means the converted spot price is above the perpetual price; negative means below. The conversion uses the latest allowed FDUSD/USDT quote available at or before the prediction time.
+
+### 15. `venue_imbalance_SOLUSDT_SPOT`
+
+Importance: **0.009416 bps** (2.003658% of total).
+
+Whether more SOL is waiting to buy or sell at the best prices in the SOL/USDT spot market.
+
+**Calculation:** `(SOL_spot_bid_qty - SOL_spot_ask_qty) / (SOL_spot_bid_qty + SOL_spot_ask_qty)`.
+
+**Meaning:** Positive means more SOL waiting to buy; negative means more waiting to sell. Uses the spot book at exactly the BTC prediction time. This is separate from the SOL perpetual imbalance.
+
+### 16. `imbalance_change_500ms_ETHUSDT_PERP`
+
+Importance: **0.009327 bps** (1.984792% of total).
 
 How ETH’s balance of waiting buy/sell orders at its best prices changed over the last 500 ms.
 
@@ -333,9 +235,69 @@ How ETH’s balance of waiting buy/sell orders at its best prices changed over t
 
 **Meaning:** Positive means ETH’s order balance moved toward buying; negative means toward selling. For a change from `-0.2` to `0.3`, the value is `+0.5`. Uses exact book timestamps.
 
-### 27. `deviation_5s__imbalance`
+### 17. `imbalance_1000PEPEUSDT_PERP`
 
-Importance: **0.005083 bps** (1.369433% of total).
+Importance: **0.009185 bps** (1.954433% of total).
+
+Whether more 1000PEPE contracts are waiting to buy or sell at the best prices.
+
+**Calculation:** `(PEPE_bid_qty - PEPE_ask_qty) / (PEPE_bid_qty + PEPE_ask_qty)`.
+
+**Meaning:** Positive means more waiting to buy; negative means more waiting to sell. Uses the `1000PEPEUSDT_PERP` book at the same time as the BTC prediction.
+
+### 18. `imbalance_SOLUSDT_PERP`
+
+Importance: **0.008717 bps** (1.854858% of total).
+
+Whether more SOL is waiting to buy or sell at SOL’s best prices.
+
+**Calculation:** `(SOL_bid_qty - SOL_ask_qty) / (SOL_bid_qty + SOL_ask_qty)`.
+
+**Meaning:** Positive means more SOL waiting to buy; negative means more waiting to sell. Uses SOL’s book at the same time as the BTC prediction.
+
+### 19. `venue_return_500ms_bps_BTCUSD1_SPOT`
+
+Importance: **0.008669 bps** (1.844725% of total).
+
+The price change over the last 500 ms in the BTC/USD1 spot market.
+
+**Calculation:** `10,000 × ln(BTCUSD1_mid_now / BTCUSD1_mid_500ms_ago)`.
+
+**Meaning:** Positive means BTC rose against USD1; negative means it fell. Both book observations must exist at exactly the requested times. This is a return within the same market, so no conversion to USDT is made.
+
+### 20. `mid_change_rate_60s`
+
+Importance: **0.008449 bps** (1.797858% of total).
+
+How often BTC’s mid changed during the last minute.
+
+**Calculation:** `number of 500 ms intervals with a price change / number of valid 500 ms intervals` over the last 60 seconds.
+
+**Meaning:** `0.8` means the price changed in 80% of the checked intervals. It measures how often the price moves, regardless of the size or direction. Requires at least 100 valid intervals.
+
+### 21. `trade_flow_100ms`
+
+Importance: **0.00813 bps** (1.730085% of total).
+
+Whether buyer-started or seller-started BTC trades had more volume in the last 100 ms.
+
+**Calculation:** `(buy_volume - sell_volume) / (buy_volume + sell_volume)` over the last 100 ms.
+
+**Meaning:** For 3 BTC of buy trades and 1 BTC of sell trades, the value is `0.5`. Positive means more buy volume; negative means more sell volume. No trades gives zero.
+
+### 22. `hawkes_count_imbalance_100ms`
+
+Importance: **0.007561 bps** (1.608982% of total).
+
+Whether very recent BTC trades are mostly buy trades or sell trades.
+
+**Calculation:** BTC `H_100`.
+
+**Meaning:** Positive means more buy trades; negative means more sell trades. Counts trades equally by size, but gives newer trades more weight. The 100 ms time scale makes it react quickly.
+
+### 23. `deviation_5s__imbalance`
+
+Importance: **0.007336 bps** (1.561008% of total).
 
 How BTC’s current balance of waiting orders at the best prices differs from its recent average.
 
@@ -343,31 +305,9 @@ How BTC’s current balance of waiting orders at the best prices differs from it
 
 **Meaning:** Positive means the balance is more tilted toward buying than its recent average; negative means more tilted toward selling. This uses an ordinary 5-second average. `imbalance_residual` instead compares with a Kalman-smoothed value.
 
-### 28. `hawkes_log_trade_rate_2000ms_ETHUSDT_PERP`
+### 24. `depth_imbalance_3`
 
-Importance: **0.005081 bps** (1.368957% of total).
-
-How busy ETH trading has been recently.
-
-**Calculation:** ETH `L_2000 = ln(1 + weighted buy rate + weighted sell rate)`.
-
-**Meaning:** Higher means more ETH trades, whether buys or sells. It uses a 2-second time scale: older trades lose weight gradually. It counts trades rather than traded ETH quantity.
-
-### 29. `volatility_60s_bps`
-
-Importance: **0.005064 bps** (1.364327% of total).
-
-How much BTC’s half-second price moves varied during the last minute.
-
-**Calculation:** `r = 10,000 × ln(mid_now / mid_500ms_ago)`
-
-`feature = sample standard deviation of r over the last 60 seconds`.
-
-**Meaning:** Like `realized_vol_30s_bps`, but uses a longer history. Higher means more variable price moves. Requires at least 100 valid half-second returns; a complete window has 120.
-
-### 30. `depth_imbalance_3`
-
-Importance: **0.005004 bps** (1.348055% of total).
+Importance: **0.006671 bps** (1.419637% of total).
 
 Whether there is more money waiting to buy or sell across the three closest price bands.
 
@@ -379,9 +319,51 @@ Whether there is more money waiting to buy or sell across the three closest pric
 
 **Meaning:** Positive means more buy orders by USDT value; negative means more sell orders. Covers a wider area around the mid than `depth_imbalance_1` or `depth_imbalance_2`.
 
-### 31. `hawkes_log_trade_rate_10000ms`
+### 25. `return_500ms_bps`
 
-Importance: **0.004867 bps** (1.311071% of total).
+Importance: **0.006475 bps** (1.377833% of total).
+
+BTC’s price change over the last 500 ms.
+
+**Calculation:** `10,000 × ln(mid_now / mid_500ms_ago)`.
+
+**Meaning:** Positive means BTC rose; negative means it fell. Uses the latest available quote at or before each time.
+
+### 26. `hawkes_volume_imbalance_100ms`
+
+Importance: **0.006327 bps** (1.346348% of total).
+
+Whether very recent BTC buy trades or sell trades had more volume, with newer trades counting more.
+
+**Calculation:** BTC `U_100`.
+
+**Meaning:** Positive means more buy volume; negative means more sell volume. Large trades matter more than small trades. Uses the same fading weights as the other Hawkes features, with a 100 ms time scale.
+
+### 27. `relative_return_eth_btc_2s_bps`
+
+Importance: **0.006167 bps** (1.312263% of total).
+
+How much ETH outperformed or underperformed BTC over the last 2 seconds.
+
+**Calculation:** `ETH_return_last_2s_bps - BTC_return_last_2s_bps`, where each return is `10,000 × ln(mid_now / mid_2s_ago)`.
+
+**Meaning:** Positive means ETH rose more, or fell less, than BTC. If ETH gained `3 bps` and BTC gained `1 bp`, the feature is `+2 bps`. Uses perpetual book prices at exact current and past timestamps.
+
+### 28. `volatility_60s_bps`
+
+Importance: **0.005856 bps** (1.246087% of total).
+
+How much BTC’s half-second price moves varied during the last minute.
+
+**Calculation:** `r = 10,000 × ln(mid_now / mid_500ms_ago)`
+
+`feature = sample standard deviation of r over the last 60 seconds`.
+
+**Meaning:** Like `realized_vol_30s_bps`, but uses a longer history. Higher means more variable price moves. Requires at least 100 valid half-second returns; a complete window has 120.
+
+### 29. `hawkes_log_trade_rate_10000ms`
+
+Importance: **0.005709 bps** (1.21482% of total).
 
 How busy BTC trading has been on a slower time scale.
 
@@ -389,69 +371,9 @@ How busy BTC trading has been on a slower time scale.
 
 **Meaning:** Higher means more trading activity. Older trades fade gradually, so this changes more slowly than the 100 ms activity feature. Trades older than 10 seconds can still contribute.
 
-### 32. `venue_return_500ms_bps_ETHUSD1_SPOT`
+### 30. `realized_vol_30s_bps`
 
-Importance: **0.004307 bps** (1.16037% of total).
-
-The price change over the last 500 ms in the ETH/USD1 spot market.
-
-**Calculation:** `10,000 × ln(ETHUSD1_mid_now / ETHUSD1_mid_500ms_ago)`.
-
-**Meaning:** Positive means ETH rose against USD1; negative means it fell. Uses exact book timestamps, within that market’s own quote currency. It gives the BTC model information about another market’s recent movement.
-
-### 33. `venue_imbalance_BTCUSD1_SPOT`
-
-Importance: **0.004264 bps** (1.148652% of total).
-
-Whether more BTC is waiting to buy or sell at the best prices in the BTC/USD1 spot market.
-
-**Calculation:** `(BTCUSD1_bid_qty - BTCUSD1_ask_qty) / (BTCUSD1_bid_qty + BTCUSD1_ask_qty)`.
-
-**Meaning:** Positive means more BTC waiting to buy; negative means more waiting to sell. Uses the spot book at exactly the BTC prediction time. USD1 is the currency used to quote this market.
-
-### 34. `hawkes_signed_burst_100_2000ms`
-
-Importance: **0.003999 bps** (1.077461% of total).
-
-Combines the direction of recent BTC trades with whether trading has become busier.
-
-**Calculation:** `H_100 × (L_100 - L_2000)`.
-
-**Meaning:** During a burst of activity, buy-heavy trading gives a positive value and sell-heavy trading a negative value. When activity is slowing, those signs reverse. If buy and sell counts are balanced, the value is near zero.
-
-### 35. `imbalance_change_500ms_SOLUSDT_PERP`
-
-Importance: **0.003878 bps** (1.044686% of total).
-
-How SOL’s balance of waiting buy/sell orders at its best prices changed over the last 500 ms.
-
-**Calculation:** `SOL_imbalance_now - SOL_imbalance_500ms_ago`.
-
-**Meaning:** Positive means SOL’s order balance moved toward buying; negative means toward selling. Uses the perpetual book at exactly the current time and 500 ms earlier.
-
-### 36. `vwap_gap_2s_bps`
-
-Importance: **0.003579 bps** (0.964172% of total).
-
-How the average BTC trade price over the last 2 seconds compares with the current mid.
-
-**Calculation:** `10,000 × ln(VWAP_last_2s / mid)`.
-
-**Meaning:** Positive means trades averaged above the current mid; negative means below. Larger trades count more. Like the 100 ms and 500 ms VWAP gaps, but uses a longer period. No trades gives zero.
-
-### 37. `spot_basis_bps_BTCUSDC_SPOT`
-
-Importance: **0.003489 bps** (0.939844% of total).
-
-How the BTC/USDC spot price compares with the BTC/USDT perpetual price after converting USDC to USDT.
-
-**Calculation:** `10,000 × ln((BTCUSDC_spot_mid × USDCUSDT_mid) / BTC_perpetual_mid)`.
-
-**Meaning:** Positive means the converted spot price is above the perpetual price; negative means below. A gap of roughly `+1 bp` means spot is about `0.01%` higher. The conversion uses an allowed past-or-current USDC/USDT quote.
-
-### 38. `realized_vol_30s_bps`
-
-Importance: **0.003397 bps** (0.915057% of total).
+Importance: **0.005247 bps** (1.1165% of total).
 
 How much BTC’s half-second price moves varied during the last 30 seconds.
 
@@ -461,49 +383,80 @@ How much BTC’s half-second price moves varied during the last 30 seconds.
 
 **Meaning:** Higher means price moves have been more variable. It measures the size of fluctuations, regardless of direction. Values are in bps. Requires at least 20 valid half-second returns; a complete window has 60.
 
-### 39. `spot_imbalance_BTCUSDT_SPOT`
+### 31. `hawkes_log_trade_rate_500ms_ETHUSDT_PERP`
 
-Importance: **0.002989 bps** (0.805128% of total).
+Importance: **0.005104 bps** (1.086108% of total).
 
-Whether more BTC is waiting to buy or sell at the best prices in the BTC/USDT spot market.
+How busy ETH trading is recently.
 
-**Calculation:** `(BTC_spot_bid_qty - BTC_spot_ask_qty) / (BTC_spot_bid_qty + BTC_spot_ask_qty)`.
+**Calculation:** ETH `L_500`.
 
-**Meaning:** Positive means more BTC waiting to buy; negative means more waiting to sell. Unlike `imbalance`, this uses the spot market rather than the perpetual market. The book must match the BTC prediction time exactly.
+**Meaning:** Higher means more ETH trades, whether buys or sells. Uses a 500 ms time scale, giving recent trades more weight. Counts trades rather than their size.
 
-### 40. `imbalance_kalman`
+### 32. `hawkes_log_trade_rate_2000ms_ETHUSDT_PERP`
 
-Importance: **0.001901 bps** (0.512113% of total).
+Importance: **0.004731 bps** (1.006618% of total).
 
-A smoother version of BTC’s best-price imbalance.
+How busy ETH trading has been recently.
 
-**Calculation:** Start each day with `smoothed = I` and `P = 1`. Then update each following row:
+**Calculation:** ETH `L_2000 = ln(1 + weighted buy rate + weighted sell rate)`.
 
-```text
-P = previous_P + 0.1 × elapsed_ms / 500
-weight = P / (P + 1)
-smoothed = previous_smoothed + weight × (I - previous_smoothed)
-P = (1 - weight) × P
-```
+**Meaning:** Higher means more ETH trades, whether buys or sells. It uses a 2-second time scale: older trades lose weight gradually. It counts trades rather than traded ETH quantity.
 
-**Meaning:** Each update moves partway from the previous smoothed value toward the current imbalance. This reduces sudden fluctuations. `P` tracks uncertainty: after a longer gap, the filter gives the new observation more weight. It uses only current and past observations and restarts each day.
+### 33. `spot_basis_bps_BTCUSDC_SPOT`
 
-### 41. `vwap_gap_5s_bps`
+Importance: **0.004172 bps** (0.887812% of total).
 
-Importance: **0.001655 bps** (0.445732% of total).
+How the BTC/USDC spot price compares with the BTC/USDT perpetual price after converting USDC to USDT.
 
-How the average BTC trade price over the last 5 seconds compares with the current mid.
+**Calculation:** `10,000 × ln((BTCUSDC_spot_mid × USDCUSDT_mid) / BTC_perpetual_mid)`.
 
-**Calculation:** `10,000 × ln(VWAP_last_5s / mid)`.
+**Meaning:** Positive means the converted spot price is above the perpetual price; negative means below. A gap of roughly `+1 bp` means spot is about `0.01%` higher. The conversion uses an allowed past-or-current USDC/USDT quote.
 
-**Meaning:** Positive means trades averaged above the current mid; negative means below. Larger trades have more weight. It looks further back than the 100 ms, 500 ms and 2-second VWAP gaps. No trades gives zero.
+### 34. `hawkes_log_trade_rate_100ms`
+
+Importance: **0.004047 bps** (0.861215% of total).
+
+How busy BTC trading is right now.
+
+**Calculation:** BTC `L_100 = ln(1 + weighted buy rate + weighted sell rate)`.
+
+**Meaning:** Higher means more recent trades, whether buys or sells. The 100 ms time scale reacts quickly. The logarithm reduces the effect of very large bursts.
+
+### 35. `depth_x_vol_ratio`
+
+Importance: **0.003942 bps** (0.838763% of total).
+
+Nearby book imbalance scaled by how volatile recent price moves are relative to the last minute.
+
+**Calculation:** `D1 × (vol_5s / vol_60s)`, where each volatility is the sample standard deviation of past 500 ms mid-price returns in bps. These research windows require at least 5 valid returns over 5 seconds and 30 over 60 seconds.
+
+**Meaning:** Positive means nearby orders lean toward buying; negative means they lean toward selling. The magnitude grows when recent volatility is high relative to the minute-long window. For `D1 = 0.4` and a volatility ratio of `2`, the feature is `0.8`. Unlike an imbalance ratio, its magnitude can exceed 1. Unavailable or zero-denominator ratios become zero. The 60-second window here has a different minimum-observation requirement from the separate `volatility_60s_bps` feature.
+
+### 36. `hawkes_log_volume_rate_100ms`
+
+Importance: **0.003327 bps** (0.707956% of total).
+
+How much BTC has traded recently, giving newer trade bars more weight.
+
+**Calculation:** `ln(1 + weighted_buy_volume_rate + weighted_sell_volume_rate)`, with each side's rate equal to `sum(BTC_volume × exp(-age_ms / 100)) × 1000 / 100`.
+
+**Meaning:** Higher means more BTC volume is trading on the 100 ms time scale, whether buyers or sellers started the trades. It measures traded amount rather than the number of trades. A few large trades can make it high even when trade count is modest.
 
 ## Small data details
 
-All inputs use information available at the prediction time. The features are calculated every 500 ms, even when their names contain 100 ms, 2 seconds or 5 seconds. A “last 5 seconds” window includes now and excludes the observation exactly 5 seconds earlier. Trade data comes in completed 100 ms summaries.
+All inputs use information available at prediction time. They are calculated every 500 ms, including features with 100 ms, 2 s or 5 s names. Rolling windows include the current observation and exclude the observation exactly one window length earlier. Trade data comes in completed 100 ms summaries. Previous-day market observations warm rolling features.
 
-Most missing trade, depth, spot, cross-market, history and Hawkes inputs become zero. The original 60-second volatility and price-change-frequency features remain missing when there is too little valid history; those rows are skipped.
+Most missing auxiliary trade, depth, cross-market, history and Hawkes inputs become zero. Exact lags require an observation at the requested timestamp. The original 60-second volatility and price-change-frequency features remain missing when history is insufficient; rows requiring those active inputs are skipped during full validation. Deviation features subtract a recent mean that includes the current observation; their depth and VWAP-gap inputs are zero-filled before that mean is calculated. Imbalance deviations average valid raw imbalance observations.
 
-The three `deviation_5s__...` features subtract a 5-second average that includes the current observation. The gap and depth inputs are already zero-filled before their averages are calculated. `deviation_5s__imbalance` averages valid raw imbalance observations instead.
+Venue book imbalances use quantities from the same market at exactly the BTC prediction timestamp. Venue returns compare that market's own mid-price quotes at exact current and past timestamps. Spot basis requires a spot book observation at exactly the prediction timestamp. Conversion quotes are available at or before prediction time, sampled no more than 1.5 seconds earlier, with underlying quote age at most 5 seconds. Deviations from parity above 50 bps are rejected and map to zero. The Kalman parameters stay fixed at `q=0.1`, `r=1`, initial variance 1 and a 500 ms reference step.
 
-For the USDC and FDUSD spot basis features, the spot book must match the prediction time. Conversion quotes must be available at or before that time, sampled no more than 1.5 seconds earlier, with an underlying quote age of at most 5 seconds. A rate more than 50 bps from parity is rejected; the unavailable feature then becomes zero. The `venue_...` returns stay in their own quote currency and do not use this conversion step.
+## Selection and validation context
+
+Research screened 191 candidates, including the 8s and 500 ms feature sets, then ran 15 main Optuna trials after an initial pilot. The top three completed parameter trials were checked on all eligible validation rows. Weak trials could be pruned after two folds; only completed trials can supply parameters. The chosen model uses **36 features**, **550 trees**, **depth 7** and learning rate approximately **0.02070**.
+
+Mean daily Pearson correlation on all eligible rows of the three 30-day validation blocks is **0.276722**, compared with **0.276023** for the original 41-feature configuration rescored under the same protocol. The smallest confirmed set within 0.0003 of the best confirmed correlation is preferred. This tolerance expresses a complexity preference, not a confidence interval.
+
+Feature and parameter comparisons use a fixed common training pool capped at 500,000 rows per fold; screening uses 10,000 validation rows per day, while final confirmation uses every eligible validation row. Target clipping uses training labels only. Labels whose 2 s horizon plus 10 ms delay reaches the next phase are purged.
+
+The development folds informed both feature selection and tuning, so these scores are tuning results. The July–September test was previously observed in the earlier notebook; it was excluded from this research and remains disabled by default. Detailed comparisons are saved in [btc_2_boost_v12_research.json](btc_2_boost_v12_research.json).
