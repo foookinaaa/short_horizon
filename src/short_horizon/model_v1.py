@@ -1,7 +1,8 @@
 r"""Train and evaluate model_v1 with settings per currency and horizon.
 
-Edit model_v1_config.py to change features or model parameters. BTC y_2s
-uses btc_2_boost_v12; all other models retain the original BTC 500ms setup.
+Edit model_v1_config.py to change features or model parameters. BTC uses
+the 500ms v12, 2s v12 and 8s v11 notebooks. ETH uses 500ms v11, 2s v3 and
+8s v3; SOL and PEPE keep their defaults.
 Kalman resets daily; rolling features use causal previous-day history.
 
     python src/short_horizon/model_v1.py --data-dir ./data \
@@ -29,6 +30,7 @@ from cross_asset_features import load_cross_features
 from multitable_features import EXTRA_FEATURE_METADATA
 from research_features import RESEARCH_FEATURE_METADATA, load_research_pack
 from hawkes_features import HAWKES_FEATURE_METADATA, load_hawkes_features
+from eth_500ms_features import ETH_FEATURE_METADATA, eth_features
 
 from model_v1_config import (
     FEATURES, CATBOOST_PARAMS, KALMAN_PARAMS, REGIME_PARAMS, ACTIVITY_PARAMS,
@@ -96,7 +98,7 @@ class FittedModel:
 
 def build_market_features(data_dir, instrument, day, book, features=None, *,
                           horizon="y_500ms", config=None):
-    """Build the complete v12 input table, also usable without target labels."""
+    """Build configured inputs with each market's notebook feature definitions."""
     root = Path(data_dir)
     config = model_config_for(instrument, horizon) if config is None else config
     names = tuple(config["features"] if features is None else features)
@@ -106,10 +108,13 @@ def build_market_features(data_dir, instrument, day, book, features=None, *,
         for kind in ("imbalance", "return_500ms_bps", "imbalance_change_500ms"))]
     others = [other for other in TARGET_INSTRUMENTS if other != instrument
               and any(name.endswith(f"_{other}") for name in cross_names)]
-    extra_names = [name for name in names if name in EXTRA_FEATURE_METADATA]
-    research_names = [name for name in names if name in RESEARCH_FEATURE_METADATA]
+    eth_names = [name for name in names if instrument == 'ETHUSDT_PERP'
+                 and name in ETH_FEATURE_METADATA]
+    extra_names = [name for name in names if name in EXTRA_FEATURE_METADATA and name not in eth_names]
+    research_names = [name for name in names if name in RESEARCH_FEATURE_METADATA and name not in eth_names]
     hawkes_names = [name for name in names if name in HAWKES_FEATURE_METADATA]
-    known = set(CORE_FEATURES) | set(cross_names) | set(extra_names) | set(research_names) | set(hawkes_names)
+    known = (set(CORE_FEATURES) | set(cross_names) | set(extra_names) | set(research_names)
+             | set(hawkes_names) | set(eth_names))
     if len(set(names)) != len(names) or not names or any(name not in known for name in names):
         raise ValueError("Select unique known features for this instrument")
     if not book.height:
@@ -133,6 +138,14 @@ def build_market_features(data_dir, instrument, day, book, features=None, *,
     if hawkes_names:
         hawkes = load_hawkes_features(root, instrument, day, book, hawkes_names)
         result = result.join(hawkes, on='ts', how='left', validate='1:1')
+    if eth_names:
+        # ETH spot basis and relative statistics use ETH as the reference market.
+        # Reuse the notebook definitions, including their neutral missing-data fallback.
+        eth_book = book.sort('ts')
+        values = eth_features(root, day, eth_book, eth_names)
+        custom = pl.DataFrame({'ts': eth_book['ts'], **{
+            name: np.where(np.isfinite(value), value, 0.) for name, value in values.items()}})
+        result = result.join(custom, on='ts', how='left', validate='1:1')
     return result.select('ts', *names)
 
 

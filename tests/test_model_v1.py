@@ -17,42 +17,47 @@ from kalman import filter_imbalance
 from test_multitable_features import book as sample_book
 
 
-def notebook_namespace(horizon="y_500ms"):
-    """Execute only v12 config and feature functions, never fitting notebook models."""
-    relative = ('500ms/btc_500_boost_v12.ipynb' if horizon == 'y_500ms'
-                else '2s/btc_2_boost_v12.ipynb')
-    path = Path(__file__).resolve().parents[1] / 'src/short_horizon/notebooks/btc' / relative
-    notebook = json.loads(path.read_text())
-    namespace = {name: getattr(model_v1, name) for name in (
-        'filter_imbalance', 'build_regime_features', 'build_activity_features',
-        'load_market_history', 'load_cross_features', 'load_research_pack',
-        'load_hawkes_features', 'iter_batches')}
-    namespace.update(np=np, pl=pl, dt=dt)
-    wanted = {'FEATURES', 'KALMAN_PARAMS', 'CATBOOST_PARAMS', 'REGIME_WINDOW_MS',
-              'REGIME_MIN_RETURNS', 'ACTIVITY_WINDOW_MS', 'ACTIVITY_MIN_PAIRS',
-              'STABILITY_WINDOW_MS', 'STABILITY_MIN_OBSERVATIONS', 'GRID_STEP_MS',
-              'TARGET', 'INSTRUMENT'}
-    for cell in notebook['cells']:
+def notebook_namespace(horizon="y_500ms", instrument="BTCUSDT_PERP"):
+    """Read notebook settings and its causal builder without executing research."""
+    if instrument == 'ETHUSDT_PERP':
+        from eth_500ms_features import build_feature_table
+        asset = 'eth'
+        paths = {
+            'y_500ms': ('500ms/eth_500_boost_v11.ipynb', 'eth_500ms_search.py'),
+            'y_2s': ('2s/eth_2_v3.ipynb', 'eth_2s_search.py'),
+            'y_8s': ('8s/eth_8_v3.ipynb', 'eth_8s_search.py'),
+        }
+    else:
+        from btc_2s_features import build_feature_table
+        asset = 'btc'
+        paths = {
+            'y_500ms': ('500ms/btc_500_boost_v12.ipynb', 'btc_500ms_search.py'),
+            'y_2s': ('2s/btc_2_boost_v12.ipynb', 'btc_2s_search.py'),
+            'y_8s': ('8s/btc_8_boost_v11.ipynb', 'btc_8s_search.py'),
+        }
+    relative, module = paths[horizon]
+    root = Path(__file__).resolve().parents[1] / 'src/short_horizon'
+    namespace = {}
+    for cell in json.loads((root/'notebooks'/asset/relative).read_text())['cells']:
         if cell['cell_type'] != 'code':
             continue
-        nodes = []
         for node in ast.parse(''.join(cell['source'])).body:
-            if isinstance(node, ast.Assign) and any(
-                    isinstance(t, ast.Name) and t.id in wanted for t in node.targets):
-                nodes.append(node)
-            if isinstance(node, ast.FunctionDef) and node.name in {'build_features', 'batches'}:
-                nodes.append(node)
-        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), namespace)
-    names = namespace['FEATURES']
-    namespace.update(
-        BOOK_COLUMNS=model_v1.BOOK_COLUMNS,
-        EXTRA_FEATURES=[f for f in names if f in model_v1.EXTRA_FEATURE_METADATA],
-        RESEARCH_FEATURES=[f for f in names if f in model_v1.RESEARCH_FEATURE_METADATA],
-        HAWKES_FEATURES=[f for f in names if f in model_v1.HAWKES_FEATURE_METADATA],
-        CROSS_INSTRUMENTS=['ETHUSDT_PERP', 'SOLUSDT_PERP', '1000PEPEUSDT_PERP'],
-        CROSS_FEATURES=[f for f in names if f.startswith(('imbalance_', 'return_500ms_bps_', 'imbalance_change_500ms_'))
-                        and any(f.endswith('_'+m) for m in model_v1.TARGET_INSTRUMENTS)],
-    )
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name in {'FEATURES', 'CATBOOST_PARAMS'}:
+                    namespace[name] = ast.literal_eval(node.value)
+    for node in ast.parse((root/module).read_text()).body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id == 'KALMAN':
+            namespace['KALMAN_PARAMS'] = {kw.arg: ast.literal_eval(kw.value) for kw in node.value.keywords}
+
+    def batches(days, clip):
+        def with_history(book):
+            day = dt.datetime.fromtimestamp(int(book['ts'].min())/1000, dt.timezone.utc).date().isoformat()
+            return build_feature_table(namespace['DATA_DIR'], day, book, namespace['FEATURES'],
+                                       kalman_params=namespace['KALMAN_PARAMS'])
+        return model_v1.iter_batches(namespace['DATA_DIR'], instrument, days, horizon,
+                                     namespace['FEATURES'], with_history, model_v1.BOOK_COLUMNS, clip)
+    namespace['batches'] = batches
     return namespace
 
 
@@ -125,10 +130,6 @@ class ModelV1Tests(unittest.TestCase):
         np.testing.assert_array_equal(features.select(model_v1.BASE_FEATURES[:3]).to_numpy(),
                                       np.column_stack((x, filtered, residual)))
         self.assertTrue(np.isnan(features.select(model_v1.BASE_FEATURES[3:]).to_numpy()).all())
-        notebook = notebook_namespace()
-        self.assertEqual(model_v1.FEATURES, tuple(notebook['FEATURES']))
-        self.assertEqual(model_v1.KALMAN_PARAMS, notebook['KALMAN_PARAMS'])
-        self.assertEqual(model_v1.make_model().get_params(), notebook['CATBOOST_PARAMS'])
         self.assertEqual(model_v1.make_model(seed=7, threads=2).get_params()["random_seed"], 7)
         self.assertEqual(model_v1.make_model(seed=7, threads=2).get_params()["thread_count"], 2)
 
@@ -152,6 +153,8 @@ class ModelV1Tests(unittest.TestCase):
 
     def test_feature_selection_excludes_self_and_preserves_reference_markets(self):
         for instrument in model_v1.TARGET_INSTRUMENTS:
+            if instrument in ("BTCUSDT_PERP", "ETHUSDT_PERP"):
+                continue  # BTC and ETH use horizon-specific notebook configurations.
             features = model_v1.features_for(instrument)
             self.assertEqual(features[:5], model_v1.BASE_FEATURES)
             self.assertEqual(len(features), 31)
@@ -218,33 +221,77 @@ class ModelV1Tests(unittest.TestCase):
             np.testing.assert_array_equal(actual[0].X, expected[0].X)
             np.testing.assert_array_equal(actual[0].y, expected[0].y)
 
-    def test_btc_2s_matches_notebook_features_params_and_batches(self):
-        namespace = notebook_namespace('y_2s')
-        config = model_v1.model_config_for('BTCUSDT_PERP', 'y_2s')
-        self.assertEqual(len(config['features']), 41)
-        self.assertEqual(config['features'], tuple(namespace['FEATURES']))
-        self.assertEqual(config['catboost_params'], namespace['CATBOOST_PARAMS'])
-        self.assertEqual(config['kalman_params'], namespace['KALMAN_PARAMS'])
+    def test_all_btc_horizons_match_latest_notebooks(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             write_market_fixture(root)
-            namespace['DATA_DIR'] = root
-            expected = list(namespace['batches'](['1970-01-02'], (-1., 1.)))
-            actual = list(model_v1._batches(root, 'BTCUSDT_PERP', ['1970-01-02'],
-                                            'y_2s', (-1., 1.)))
-            self.assertEqual(len(actual), 1)
-            self.assertEqual(actual[0].X.shape, (160, 41))
-            np.testing.assert_array_equal(actual[0].ts, expected[0].ts)
-            np.testing.assert_array_equal(actual[0].X, expected[0].X)
-            np.testing.assert_array_equal(actual[0].y, expected[0].y)
-            for feature in ('spot_basis_bps_BTCUSDC_SPOT', 'spot_basis_bps_BTCFDUSD_SPOT',
-                            'venue_return_500ms_bps_ETHUSD1_SPOT'):
-                self.assertTrue(np.any(actual[0].X[:, config['features'].index(feature)] != 0))
+            for horizon, count in [('y_500ms', 37), ('y_2s', 36), ('y_8s', 21)]:
+                with self.subTest(horizon=horizon):
+                    namespace = notebook_namespace(horizon)
+                    config = model_v1.model_config_for('BTCUSDT_PERP', horizon)
+                    self.assertEqual(len(config['features']), count)
+                    self.assertEqual(config['features'], tuple(namespace['FEATURES']))
+                    self.assertEqual(config['catboost_params'], namespace['CATBOOST_PARAMS'])
+                    self.assertEqual(config['kalman_params'], namespace['KALMAN_PARAMS'])
+                    namespace['DATA_DIR'] = root
+                    expected = list(namespace['batches'](['1970-01-02'], (-1., 1.)))
+                    actual = list(model_v1._batches(root, 'BTCUSDT_PERP', ['1970-01-02'],
+                                                    horizon, (-1., 1.)))
+                    self.assertEqual(len(actual), 1)
+                    self.assertEqual(actual[0].X.shape, (160, count))
+                    np.testing.assert_array_equal(actual[0].ts, expected[0].ts)
+                    np.testing.assert_array_equal(actual[0].X, expected[0].X)
+                    np.testing.assert_array_equal(actual[0].y, expected[0].y)
+                    for feature in ('spot_basis_bps_BTCUSDC_SPOT', 'spot_basis_bps_BTCFDUSD_SPOT'):
+                        if feature in config['features']:
+                            self.assertTrue(np.any(actual[0].X[:, config['features'].index(feature)] != 0))
 
-    def test_only_btc_2s_changes_and_configs_are_independent(self):
+    def test_all_eth_horizons_match_selected_notebooks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_market_fixture(root)
+            for venue, market, factor in [('ETHUSDT_SPOT','ETHUSDT_PERP',1.001),
+                                           ('ETHUSDC_SPOT','ETHUSDT_PERP',1.002),
+                                           ('ETHFDUSD_SPOT','ETHUSDT_PERP',.999),
+                                           ('SOLUSDC_SPOT','SOLUSDT_PERP',1.001)]:
+                (root/'book'/venue).mkdir(exist_ok=True)
+                for day in ('1970-01-01','1970-01-02','1970-01-03'):
+                    source = pl.read_parquet(root/'book'/market/f'{day}.parquet')
+                    source.with_columns((pl.col('bid_px')*factor).alias('bid_px'),
+                                        (pl.col('ask_px')*factor).alias('ask_px')).write_parquet(
+                                            root/'book'/venue/f'{day}.parquet')
+            book = pl.read_parquet(root/'book/ETHUSDT_PERP/1970-01-02.parquet')
+            for horizon, count, q in [('y_500ms',37,.3), ('y_2s',37,.1), ('y_8s',30,.01)]:
+                with self.subTest(horizon=horizon):
+                    namespace = notebook_namespace(horizon, 'ETHUSDT_PERP')
+                    config = model_v1.model_config_for('ETHUSDT_PERP', horizon)
+                    self.assertEqual(config['features'], tuple(namespace['FEATURES']))
+                    self.assertEqual(config['catboost_params'], namespace['CATBOOST_PARAMS'])
+                    self.assertEqual(config['kalman_params'], namespace['KALMAN_PARAMS'])
+                    self.assertEqual(config['kalman_params']['q'], q)
+                    namespace['DATA_DIR'] = root
+                    expected = list(namespace['batches'](['1970-01-02'], (-1.,1.)))
+                    actual = list(model_v1._batches(root, 'ETHUSDT_PERP', ['1970-01-02'],
+                                                    horizon, (-1.,1.)))
+                    self.assertEqual(len(actual), 1)
+                    self.assertEqual(actual[0].X.shape, (160, count))
+                    np.testing.assert_array_equal(actual[0].ts, expected[0].ts)
+                    np.testing.assert_array_equal(actual[0].X, expected[0].X)
+                    np.testing.assert_array_equal(actual[0].y, expected[0].y)
+                    j = config['features'].index('spot_basis_bps_ETHUSDC_SPOT')
+                    np.testing.assert_allclose(actual[0].X[:, j], 10_000*np.log(1.002*1.0001), atol=1e-10)
+                    _, residual = filter_imbalance(book['ts'].to_numpy(),
+                        ((book['bid_qty']-book['ask_qty'])/(book['bid_qty']+book['ask_qty'])).to_numpy(),
+                        **config['kalman_params'])
+                    np.testing.assert_array_equal(actual[0].X[:, config['features'].index('imbalance_residual')], residual)
+                    reversed_features = model_v1.build_market_features(root, 'ETHUSDT_PERP',
+                        '1970-01-02', book.reverse(), horizon=horizon)
+                    np.testing.assert_array_equal(reversed_features.select(config['features']).to_numpy(), actual[0].X)
+
+    def test_other_currencies_stay_unchanged_and_configs_are_independent(self):
         for instrument in model_v1.TARGET_INSTRUMENTS:
             for horizon in model_v1.HORIZONS:
-                if (instrument, horizon) == ('BTCUSDT_PERP', 'y_2s'):
+                if instrument in ('BTCUSDT_PERP', 'ETHUSDT_PERP'):
                     continue
                 config = model_v1.model_config_for(instrument, horizon)
                 self.assertEqual(config['features'], model_v1.features_for(instrument))
@@ -254,9 +301,10 @@ class ModelV1Tests(unittest.TestCase):
         other = model_v1.MODEL_CONFIGS['ETHUSDT_PERP']['y_8s']
         self.assertIsNot(first['catboost_params'], other['catboost_params'])
         self.assertIsNot(first['kalman_params'], other['kalman_params'])
+        original_depth = first['catboost_params']['depth']
         snapshot = model_v1.model_config_for('ETHUSDT_PERP', 'y_2s')
         snapshot['catboost_params']['depth'] = 2
-        self.assertEqual(first['catboost_params']['depth'], 7)
+        self.assertEqual(first['catboost_params']['depth'], original_depth)
 
     def test_custom_config_and_fitted_preprocessing_survive_config_edits(self):
         config = model_v1.MODEL_CONFIGS['ETHUSDT_PERP']['y_2s']
@@ -310,6 +358,8 @@ class ModelV1Tests(unittest.TestCase):
                             (instrument, 100, 'count', ''),
                             (instrument, 100, 'volume', ''),
                             (reference, 500, 'count', '_'+reference)):
+                        if f'hawkes_{kind}_imbalance_{tau}ms{suffix}' not in names:
+                            continue
                         trades = pl.concat([pl.read_parquet(root/'trades'/market/f'{day}.parquet')
                                             for day in ('1970-01-01', '1970-01-02')]).filter(
                                                 pl.col('ts') <= start)
@@ -334,7 +384,7 @@ class ModelV1Tests(unittest.TestCase):
                     for file, frame in saved.items():
                         frame.write_parquet(file)
                     empty = model_v1.build_market_features(root, instrument, '1970-01-02', book.head(0))
-                    self.assertEqual(empty.shape, (0, 32))
+                    self.assertEqual(empty.shape, (0, 1+len(names)))
 
     def test_fit_and_score_smoke_for_every_market_and_horizon(self):
         with tempfile.TemporaryDirectory() as tmp:
