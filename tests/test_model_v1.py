@@ -27,6 +27,22 @@ def notebook_namespace(horizon="y_500ms", instrument="BTCUSDT_PERP"):
             'y_2s': ('2s/eth_2_v3.ipynb', 'eth_2s_search.py'),
             'y_8s': ('8s/eth_8_v3.ipynb', 'eth_8s_search.py'),
         }
+    elif instrument == 'SOLUSDT_PERP':
+        from sol_500ms_features import build_feature_table
+        asset = 'sol'
+        paths = {
+            'y_500ms': ('500ms/sol_500_v3.ipynb', 'sol_500ms_search.py'),
+            'y_2s': ('2s/sol_2_v3.ipynb', 'sol_2s_search.py'),
+            'y_8s': ('8s/sol_8_v3.ipynb', 'sol_8s_search.py'),
+        }
+    elif instrument == '1000PEPEUSDT_PERP':
+        from pepe_500ms_features import build_feature_table
+        asset = 'pepe'
+        paths = {
+            'y_500ms': ('500ms/pepe_500_v3.ipynb', 'pepe_500ms_search.py'),
+            'y_2s': ('2s/pepe_2_v3.ipynb', 'pepe_2s_search.py'),
+            'y_8s': ('8s/pepe_8_v3.ipynb', 'pepe_8s_search.py'),
+        }
     else:
         from btc_2s_features import build_feature_table
         asset = 'btc'
@@ -151,11 +167,10 @@ class ModelV1Tests(unittest.TestCase):
                                     "bid_px": pl.Float64, "ask_px": pl.Float64})
         self.assertEqual(model_v1.build_features(book).shape, (0, 6))
 
-    def test_feature_selection_excludes_self_and_preserves_reference_markets(self):
+    def test_legacy_defaults_exclude_self_and_preserve_reference_markets(self):
+        from model_v1_config import default_config
         for instrument in model_v1.TARGET_INSTRUMENTS:
-            if instrument in ("BTCUSDT_PERP", "ETHUSDT_PERP"):
-                continue  # BTC and ETH use horizon-specific notebook configurations.
-            features = model_v1.features_for(instrument)
+            features = default_config(instrument)['features']
             self.assertEqual(features[:5], model_v1.BASE_FEATURES)
             self.assertEqual(len(features), 31)
             self.assertEqual(len(features), len(set(features)))
@@ -288,15 +303,119 @@ class ModelV1Tests(unittest.TestCase):
                         '1970-01-02', book.reverse(), horizon=horizon)
                     np.testing.assert_array_equal(reversed_features.select(config['features']).to_numpy(), actual[0].X)
 
-    def test_other_currencies_stay_unchanged_and_configs_are_independent(self):
+    def test_all_sol_horizons_match_selected_notebooks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_market_fixture(root)
+            for venue, market, factor in [('SOLUSDT_SPOT', 'SOLUSDT_PERP', 1.001),
+                                           ('SOLUSDC_SPOT', 'SOLUSDT_PERP', 1.002),
+                                           ('SOLFDUSD_SPOT', 'SOLUSDT_PERP', .999),
+                                           ('ETHUSDC_SPOT', 'ETHUSDT_PERP', 1.003)]:
+                (root/'book'/venue).mkdir(exist_ok=True)
+                for day in ('1970-01-01', '1970-01-02', '1970-01-03'):
+                    source = pl.read_parquet(root/'book'/market/f'{day}.parquet')
+                    source.with_columns((pl.col('bid_px')*factor).alias('bid_px'),
+                                        (pl.col('ask_px')*factor).alias('ask_px')).write_parquet(
+                                            root/'book'/venue/f'{day}.parquet')
+            book = pl.read_parquet(root/'book/SOLUSDT_PERP/1970-01-02.parquet')
+            for horizon, count, q in [('y_500ms', 37, .3), ('y_2s', 34, .1), ('y_8s', 30, .01)]:
+                with self.subTest(horizon=horizon):
+                    namespace = notebook_namespace(horizon, 'SOLUSDT_PERP')
+                    config = model_v1.model_config_for('SOLUSDT_PERP', horizon)
+                    self.assertEqual(config['features'], tuple(namespace['FEATURES']))
+                    self.assertEqual(config['catboost_params'], namespace['CATBOOST_PARAMS'])
+                    self.assertEqual(config['kalman_params'], namespace['KALMAN_PARAMS'])
+                    self.assertEqual(config['kalman_params']['q'], q)
+                    namespace['DATA_DIR'] = root
+                    expected = list(namespace['batches'](['1970-01-02'], (-1., 1.)))
+                    actual = list(model_v1._batches(root, 'SOLUSDT_PERP', ['1970-01-02'],
+                                                    horizon, (-1., 1.)))
+                    self.assertEqual(len(actual), 1)
+                    self.assertEqual(actual[0].X.shape, (160, count))
+                    np.testing.assert_array_equal(actual[0].ts, expected[0].ts)
+                    np.testing.assert_array_equal(actual[0].X, expected[0].X)
+                    np.testing.assert_array_equal(actual[0].y, expected[0].y)
+                    j = config['features'].index('spot_basis_bps_SOLUSDC_SPOT')
+                    np.testing.assert_allclose(actual[0].X[:, j], 10_000*np.log(1.002*1.0001), atol=1e-10)
+                    _, residual = filter_imbalance(book['ts'].to_numpy(),
+                        ((book['bid_qty']-book['ask_qty'])/(book['bid_qty']+book['ask_qty'])).to_numpy(),
+                        **config['kalman_params'])
+                    np.testing.assert_array_equal(actual[0].X[:, config['features'].index('imbalance_residual')], residual)
+                    reversed_features = model_v1.build_market_features(root, 'SOLUSDT_PERP',
+                        '1970-01-02', book.reverse(), horizon=horizon)
+                    np.testing.assert_array_equal(reversed_features.select(config['features']).to_numpy(), actual[0].X)
+
+    def test_all_pepe_horizons_match_selected_notebooks(self):
+        instrument = '1000PEPEUSDT_PERP'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start = write_market_fixture(root)
+            for venue, market, factor in [('1000PEPEUSDC_PERP', instrument, 1.002),
+                                           ('SOLUSDC_SPOT', 'SOLUSDT_PERP', .999)]:
+                (root/'book'/venue).mkdir(exist_ok=True)
+                for day in ('1970-01-01', '1970-01-02', '1970-01-03'):
+                    source = pl.read_parquet(root/'book'/market/f'{day}.parquet')
+                    source.with_columns((pl.col('bid_px')*factor).alias('bid_px'),
+                                        (pl.col('ask_px')*factor).alias('ask_px'),
+                                        (pl.col('bid_qty')+.75).alias('bid_qty')).write_parquet(
+                                            root/'book'/venue/f'{day}.parquet')
+            book = pl.read_parquet(root/'book'/instrument/'1970-01-02.parquet')
+            for horizon, count, q in [('y_500ms', 37, .1), ('y_2s', 39, .003), ('y_8s', 19, .001)]:
+                with self.subTest(horizon=horizon):
+                    namespace = notebook_namespace(horizon, instrument)
+                    config = model_v1.model_config_for(instrument, horizon)
+                    self.assertEqual(config['features'], tuple(namespace['FEATURES']))
+                    self.assertEqual(config['catboost_params'], namespace['CATBOOST_PARAMS'])
+                    self.assertEqual(config['kalman_params'], namespace['KALMAN_PARAMS'])
+                    self.assertEqual(config['kalman_params']['q'], q)
+                    namespace['DATA_DIR'] = root
+                    expected = list(namespace['batches'](['1970-01-02'], (-1., 1.)))
+                    actual = list(model_v1._batches(root, instrument, ['1970-01-02'], horizon, (-1., 1.)))
+                    self.assertEqual(len(actual), 1)
+                    self.assertEqual(actual[0].X.shape, (160, count))
+                    np.testing.assert_array_equal(actual[0].ts, expected[0].ts)
+                    np.testing.assert_array_equal(actual[0].X, expected[0].X)
+                    np.testing.assert_array_equal(actual[0].y, expected[0].y)
+                    _, residual = filter_imbalance(book['ts'].to_numpy(),
+                        ((book['bid_qty']-book['ask_qty'])/(book['bid_qty']+book['ask_qty'])).to_numpy(),
+                        **config['kalman_params'])
+                    np.testing.assert_array_equal(actual[0].X[:, config['features'].index('imbalance_residual')], residual)
+                    basis = 'quote_basis_bps_1000PEPEUSDC_PERP'
+                    if basis in config['features']:
+                        # Same 1,000-PEPE units: convert USDC, without multiplying prices by 1,000.
+                        np.testing.assert_allclose(actual[0].X[:, config['features'].index(basis)],
+                                                   10_000*np.log(1.002*1.0001), atol=1e-10)
+                    venue_return = 'venue_return_500ms_bps_1000PEPEUSDC_PERP'
+                    if venue_return in config['features']:
+                        self.assertTrue(np.any(actual[0].X[:, config['features'].index(venue_return)] != 0))
+                    # Independently sum trade impulses to verify own/cross source routing.
+                    for market, tau, feature in [
+                            (instrument, 100, 'hawkes_log_trade_rate_100ms'),
+                            ('ETHUSDT_PERP', 500, 'hawkes_log_trade_rate_500ms_ETHUSDT_PERP'),
+                            ('ETHUSDT_PERP', 2000, 'hawkes_log_trade_rate_2000ms_ETHUSDT_PERP'),
+                            ('BTCUSDT_PERP', 2000, 'hawkes_log_trade_rate_2000ms_BTCUSDT_PERP')]:
+                        if feature not in config['features']:
+                            continue
+                        trades = pl.concat([pl.read_parquet(root/'trades'/market/f'{day}.parquet')
+                                            for day in ('1970-01-01', '1970-01-02')]).filter(pl.col('ts') <= start)
+                        weight = np.exp(-(start-trades['ts'].to_numpy())/tau)*1000/tau
+                        rate = np.sum((trades['buy_n']+trades['sell_n']).to_numpy()*weight)
+                        self.assertAlmostEqual(actual[0].X[0, config['features'].index(feature)], np.log1p(rate))
+                    reversed_features = model_v1.build_market_features(root, instrument,
+                        '1970-01-02', book.reverse(), horizon=horizon)
+                    np.testing.assert_array_equal(reversed_features.select(config['features']).to_numpy(), actual[0].X)
+                    prefix = model_v1.build_market_features(root, instrument, '1970-01-02', book.head(20), horizon=horizon)
+                    np.testing.assert_allclose(prefix.select(config['features']).to_numpy(), actual[0].X[:20], atol=1e-12)
+
+    def test_configs_are_independent(self):
         for instrument in model_v1.TARGET_INSTRUMENTS:
-            for horizon in model_v1.HORIZONS:
-                if instrument in ('BTCUSDT_PERP', 'ETHUSDT_PERP'):
-                    continue
-                config = model_v1.model_config_for(instrument, horizon)
-                self.assertEqual(config['features'], model_v1.features_for(instrument))
-                self.assertEqual(config['catboost_params'], model_v1.CATBOOST_PARAMS)
-                self.assertEqual(config['kalman_params'], model_v1.KALMAN_PARAMS)
+            configs = model_v1.MODEL_CONFIGS[instrument]
+            for key in ('catboost_params', 'kalman_params', 'regime_params', 'activity_params'):
+                self.assertEqual(len({id(config[key]) for config in configs.values()}), 3)
+            for horizon, config in configs.items():
+                snapshot = model_v1.model_config_for(instrument, horizon)
+                for key in ('catboost_params', 'kalman_params', 'regime_params', 'activity_params'):
+                    self.assertIsNot(snapshot[key], config[key])
         first = model_v1.MODEL_CONFIGS['ETHUSDT_PERP']['y_2s']
         other = model_v1.MODEL_CONFIGS['ETHUSDT_PERP']['y_8s']
         self.assertIsNot(first['catboost_params'], other['catboost_params'])

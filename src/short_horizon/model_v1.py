@@ -2,7 +2,7 @@ r"""Train and evaluate model_v1 with settings per currency and horizon.
 
 Edit model_v1_config.py to change features or model parameters. BTC uses
 the 500ms v12, 2s v12 and 8s v11 notebooks. ETH uses 500ms v11, 2s v3 and
-8s v3; SOL and PEPE keep their defaults.
+8s v3. SOL and PEPE each use 500ms v3, 2s v3 and 8s v3.
 Kalman resets daily; rolling features use causal previous-day history.
 
     python src/short_horizon/model_v1.py --data-dir ./data \
@@ -31,6 +31,8 @@ from multitable_features import EXTRA_FEATURE_METADATA
 from research_features import RESEARCH_FEATURE_METADATA, load_research_pack
 from hawkes_features import HAWKES_FEATURE_METADATA, load_hawkes_features
 from eth_500ms_features import ETH_FEATURE_METADATA, eth_features
+from sol_500ms_features import SOL_FEATURE_METADATA, sol_features
+from pepe_500ms_features import PEPE_FEATURE_METADATA, pepe_features
 
 from model_v1_config import (
     FEATURES, CATBOOST_PARAMS, KALMAN_PARAMS, REGIME_PARAMS, ACTIVITY_PARAMS,
@@ -110,11 +112,16 @@ def build_market_features(data_dir, instrument, day, book, features=None, *,
               and any(name.endswith(f"_{other}") for name in cross_names)]
     eth_names = [name for name in names if instrument == 'ETHUSDT_PERP'
                  and name in ETH_FEATURE_METADATA]
-    extra_names = [name for name in names if name in EXTRA_FEATURE_METADATA and name not in eth_names]
-    research_names = [name for name in names if name in RESEARCH_FEATURE_METADATA and name not in eth_names]
+    sol_names = [name for name in names if instrument == 'SOLUSDT_PERP'
+                 and name in SOL_FEATURE_METADATA]
+    pepe_names = [name for name in names if instrument == '1000PEPEUSDT_PERP'
+                  and name in PEPE_FEATURE_METADATA]
+    custom_names = eth_names + sol_names + pepe_names
+    extra_names = [name for name in names if name in EXTRA_FEATURE_METADATA and name not in custom_names]
+    research_names = [name for name in names if name in RESEARCH_FEATURE_METADATA and name not in custom_names]
     hawkes_names = [name for name in names if name in HAWKES_FEATURE_METADATA]
     known = (set(CORE_FEATURES) | set(cross_names) | set(extra_names) | set(research_names)
-             | set(hawkes_names) | set(eth_names))
+             | set(hawkes_names) | set(custom_names))
     if len(set(names)) != len(names) or not names or any(name not in known for name in names):
         raise ValueError("Select unique known features for this instrument")
     if not book.height:
@@ -144,6 +151,20 @@ def build_market_features(data_dir, instrument, day, book, features=None, *,
         eth_book = book.sort('ts')
         values = eth_features(root, day, eth_book, eth_names)
         custom = pl.DataFrame({'ts': eth_book['ts'], **{
+            name: np.where(np.isfinite(value), value, 0.) for name, value in values.items()}})
+        result = result.join(custom, on='ts', how='left', validate='1:1')
+    if sol_names:
+        # SOL basis and relative returns must use SOL prices as their reference.
+        sol_book = book.sort('ts')
+        values = sol_features(root, day, sol_book, sol_names)
+        custom = pl.DataFrame({'ts': sol_book['ts'], **{
+            name: np.where(np.isfinite(value), value, 0.) for name, value in values.items()}})
+        result = result.join(custom, on='ts', how='left', validate='1:1')
+    if pepe_names:
+        # Keep PEPE units and USDC conversion identical to the notebook definitions.
+        pepe_book = book.sort('ts')
+        values = pepe_features(root, day, pepe_book, pepe_names)
+        custom = pl.DataFrame({'ts': pepe_book['ts'], **{
             name: np.where(np.isfinite(value), value, 0.) for name, value in values.items()}})
         result = result.join(custom, on='ts', how='left', validate='1:1')
     return result.select('ts', *names)
@@ -242,7 +263,6 @@ def main():
     print(f"{'instrument':20} {'horizon':9} {'fit_rows':>9} {'corr':>9} {'SE':>9} {'days':>5}", flush=True)
     for instrument in args.instruments:
         for h in args.horizons:
-            print(f"Fitting {instrument} {h} ...", flush=True)
             fitted = fit(args.data_dir, instrument, args.train, horizons=[h],
                          max_fit_rows=args.max_fit_rows, seed=args.seed, threads=args.threads)
             values = np.asarray(score(args.data_dir, instrument, args.valid, fitted)[h])
