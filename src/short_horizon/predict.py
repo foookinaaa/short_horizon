@@ -1,13 +1,10 @@
-"""Submission skeleton — a working model in the required interface.
+"""Submission runner for the frozen best completed model_v1 profile.
 
-It implements the baseline (OLS on top-of-book imbalance) with trained
-coefficients in `COEFFICIENTS`.
-
-Note what makes this pass the causality check: every prediction at t is built
-only from the row at t. As soon as you add rolling features, use backward-only
-windows — a centred window or a shift(-k) will be caught and disqualified.
+The previous OLS baseline remains available with --profile legacy.
+Best-profile inference uses only the requested day and its preceding day.
 """
 import argparse
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -42,7 +39,7 @@ COEFFICIENTS = {
 }
 
 
-def predict_day(data_dir, instrument, date):
+def predict_legacy_day(data_dir, instrument, date):
     """Return one prediction per grid point, in grid order.
 
     Must return exactly len(grid) values: the grid is fixed, not derived from
@@ -72,16 +69,29 @@ def predict_day(data_dir, instrument, date):
     return grid, preds
 
 
+def predict_day(data_dir, instrument, date, bundle_dir=None):
+    from model_v1 import predict_day as predict_best
+    return predict_best(data_dir, instrument, date, bundle_dir=bundle_dir)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--date", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument('--profile', choices=('best', 'legacy'), default='best')
+    ap.add_argument('--bundle-dir', type=Path)
     a = ap.parse_args()
+    from model_v1_best import require_prediction_data
+    try:
+        require_prediction_data(a.data_dir, a.date)
+    except (ValueError, FileNotFoundError) as error:
+        ap.error(str(error))
 
     ts, inst, cols = [], [], {c: [] for c in PREDICTION_COLUMNS}
     for instrument in TARGET_INSTRUMENTS:
-        grid, preds = predict_day(a.data_dir, instrument, a.date)
+        grid, preds = (predict_day(a.data_dir, instrument, a.date, a.bundle_dir)
+                       if a.profile == 'best' else predict_legacy_day(a.data_dir, instrument, a.date))
         ts.append(grid)
         inst.append(np.full(len(grid), instrument))
         for c, h in zip(PREDICTION_COLUMNS, HORIZONS):
@@ -92,6 +102,7 @@ def main():
         "instrument": np.concatenate(inst),
         **{c: np.concatenate(v).astype("float64") for c, v in cols.items()},
     })
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(table, a.out, compression="zstd")
     print(f"{table.num_rows:,} rows -> {a.out}")
 
