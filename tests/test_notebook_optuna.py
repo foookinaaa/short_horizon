@@ -123,7 +123,7 @@ class Notebook2sOptunaTests(NotebookOptunaTests):
     notebook = NOTEBOOK.parents[1] / '2s/btc_2_boost_v11.ipynb'
 
     def test_reference_search_space_and_2s_configuration(self):
-        reference = self.notebook.with_name('btc_500_boost_v11.ipynb')
+        reference = NOTEBOOK
         actual = json.loads(self.notebook.read_text())
         expected = json.loads(reference.read_text())
         def assignments(book):
