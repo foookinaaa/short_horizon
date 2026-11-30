@@ -1,7 +1,9 @@
 # Results
 
-How to reproduce:
+How to reproduce: \
+python = ">=3.13"
 ```bash
+poetry install 
 python src/short_horizon/model_v1.py --data-dir ./data --train 2025-09-15 2026-07-14 --valid 2026-07-15 2026-09-14
 python src/short_horizon/predict.py  --data-dir ./data --date {YOUR DATE} --out preds.parquet
 ```
